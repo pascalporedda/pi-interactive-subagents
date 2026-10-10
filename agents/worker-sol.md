@@ -1,10 +1,10 @@
 ---
 name: worker-sol
-description: General-purpose implementer on GPT-5.6 Sol — reads, writes, and edits code. Pick when you want the job run on Sol (thinking: medium, faster than Opus).
+description: General-purpose implementer on GPT-6.1 Sol — reads, writes, and edits code. Default choice for most coding tasks (thinking: high).
 tools: read, write, edit, bash, web_search, web_fetch
 subagent_agents: scout, researcher
-model: global.openai.gpt-5.6-sol
-thinking: medium
+model: us.openai.gpt-6.1-sol
+thinking: high
 system-prompt: append
 auto-exit: true
 ---

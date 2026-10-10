@@ -1172,8 +1172,8 @@ describe("subagent discovery", () => {
     );
   });
 
-  it("bundled scout/researcher/worker-opus/worker-sol all resolve as non-interactive (auto-exit)", () => {
-    for (const name of ["scout", "researcher", "worker-opus", "worker-sol"]) {
+  it("bundled scout/researcher/worker-sol all resolve as non-interactive (auto-exit)", () => {
+    for (const name of ["scout", "researcher", "worker-sol"]) {
       const defs = testApi.loadAgentDefaults(name);
       assert.ok(defs, `expected bundled agent ${name} to be discoverable`);
       assert.equal(
@@ -1184,9 +1184,9 @@ describe("subagent discovery", () => {
     }
   });
 
-  it("worker-opus is granted the spawning toolset restricted to scout and researcher", () => {
-    const worker = testApi.loadAgentDefaults("worker-opus");
-    assert.ok(worker, "expected bundled worker-opus to be discoverable");
+  it("worker-sol is granted the spawning toolset restricted to scout and researcher", () => {
+    const worker = testApi.loadAgentDefaults("worker-sol");
+    assert.ok(worker, "expected bundled worker-sol to be discoverable");
     assert.deepEqual(worker.subagentAgents, ["scout", "researcher"]);
 
     const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, { grantSpawning: true });
