@@ -92,9 +92,10 @@ If the reply arrives while the sub-agent is still mid-turn, it is absorbed into 
 | ----- | ----- | ----- | ---- |
 | **scout** | `opencode-go/glm-5.3-flash` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
 | **researcher** | `opencode-go/glm-5.3-flash` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **worker-sol** | `us.openai.gpt-6.1-sol` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on GPT-6.1 Sol (thinking: high); may spawn `scout` and `researcher` |
+| **worker-sol** | `openai/gpt-6.1-sol` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on GPT-6.1 Sol (thinking: medium); may spawn `scout` and `researcher` |
+| **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); may spawn `scout` and `researcher` |
 
-All three are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
+All four are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
 
 ## Custom agents
 
