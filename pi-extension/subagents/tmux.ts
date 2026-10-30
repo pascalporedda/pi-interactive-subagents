@@ -139,29 +139,50 @@ export function describeSurface(info: SurfaceInfo): string {
     : `in window ${info.windowName} (pane ${info.pane})`;
 }
 
+/** "unknown" = tmux could not be queried (server hiccup); callers must not treat it as gone. */
+export type PaneState = "present" | "absent" | "unknown";
+
 /** Explicit existence check. `display-message -t <dead pane>` exits 0 with empty output on tmux 3.8, so list all panes instead. */
-export function paneExists(pane: string): boolean {
+export function paneState(pane: string): PaneState {
   try {
-    return tmux(["list-panes", "-a", "-F", "#{pane_id}"]).split("\n").includes(pane);
+    return tmux(["list-panes", "-a", "-F", "#{pane_id}"]).split("\n").includes(pane) ? "present" : "absent";
   } catch {
-    // tmux server unreachable: the pane is gone for our purposes.
-    return false;
+    return "unknown";
   }
 }
 
-function resolveRoot(env: NodeJS.ProcessEnv): { rootPane: string; windowId: string; sessionId: string } {
-  const candidates = [env.PI_SUBAGENT_ROOT_PANE, env.TMUX_PANE].filter((p): p is string => !!p);
-  for (const pane of candidates) {
+export function paneExists(pane: string): boolean {
+  return paneState(pane) === "present";
+}
+
+/** `display-message -p [-t target] <format>`; throws on tmux errors. */
+export type TmuxDisplay = (target: string | undefined, format: string) => string;
+
+const tmuxDisplay: TmuxDisplay = (target, format) =>
+  tmux(target ? ["display-message", "-p", "-t", target, format] : ["display-message", "-p", format]);
+
+/**
+ * Resolve the overflow pool key (root pane) plus the window/session to place
+ * into. PI_SUBAGENT_ROOT_PANE stays the pool key even when that pane is dead,
+ * so nested agents keep sharing (and reusing) their original root's windows;
+ * window/session then come from this process's own pane or the current client.
+ */
+export function resolveRoot(
+  env: NodeJS.ProcessEnv,
+  display: TmuxDisplay = tmuxDisplay,
+): { rootPane: string; windowId: string; sessionId: string } {
+  const lookup = (pane: string | undefined) => {
     try {
-      const out = tmux(["display-message", "-p", "-t", pane, "#{pane_id}\t#{window_id}\t#{session_id}"]);
-      const [id, windowId, sessionId] = out.split("\t");
-      // A dead pane id yields empty output with exit 0 — fall through.
-      if (id === pane && windowId && sessionId) return { rootPane: pane, windowId, sessionId };
+      const [id, windowId, sessionId] = display(pane, "#{pane_id}\t#{window_id}\t#{session_id}").split("\t");
+      // A dead pane id yields empty output with exit 0.
+      if (id && (!pane || id === pane) && windowId && sessionId) return { pane: id, windowId, sessionId };
     } catch {}
-  }
-  const out = tmux(["display-message", "-p", "#{pane_id}\t#{window_id}\t#{session_id}"]);
-  const [rootPane, windowId, sessionId] = out.split("\t");
-  return { rootPane, windowId, sessionId };
+    return null;
+  };
+  const root = env.PI_SUBAGENT_ROOT_PANE;
+  const here = (root ? lookup(root) : null) ?? (env.TMUX_PANE ? lookup(env.TMUX_PANE) : null) ?? lookup(undefined);
+  if (!here) throw new Error("Could not resolve the current tmux pane");
+  return { rootPane: root || here.pane, windowId: here.windowId, sessionId: here.sessionId };
 }
 
 function tagPane(pane: string): void {
@@ -199,8 +220,7 @@ function newOverflowWindow(sessionId: string, rootPane: string, cwd: string): Su
   if (!pane?.startsWith("%") || !windowId) throw new Error(`Unexpected tmux new-window output: ${out}`);
   try {
     tmux(["set-option", "-w", "-t", windowId, POOL_TAG, rootPane]);
-    // Belt and braces: pi sets the terminal title; keep our name stable.
-    tmux(["set-option", "-w", "-t", windowId, "automatic-rename", "off"]);
+    // pi sets the terminal title; keep our name stable.
     tmux(["set-option", "-w", "-t", windowId, "allow-rename", "off"]);
   } catch {}
   return { pane, windowId, windowName: name, placement: "overflow" };
@@ -326,6 +346,13 @@ export function doneFileForScript(scriptPath: string): string {
   return scriptPath.replace(/\.sh$/, "") + ".done";
 }
 
+/** Fresh nonce + done file + shell trailer for one launch of `scriptPath`. */
+export function prepareExitTrailer(scriptPath: string): { doneNonce: string; doneFile: string; trailer: string } {
+  const doneNonce = generateDoneNonce();
+  const doneFile = doneFileForScript(scriptPath);
+  return { doneNonce, doneFile, trailer: buildExitTrailer(doneNonce, doneFile) };
+}
+
 const MARKER_PREFIX = "__SUBAGENT_" + "DONE_";
 
 /**
@@ -339,12 +366,14 @@ export function buildExitTrailer(nonce: string, doneFile: string): string {
   const head = MARKER_PREFIX.slice(0, 11);
   const tail = MARKER_PREFIX.slice(11);
   return (
-    `; __pi_rc=$?; printf '%s\\n' "$__pi_rc" > ${shellEscape(doneFile)}; ` +
+    `; __pi_rc=$?; printf '%s\\n' "$__pi_rc" > ${shellEscape(doneFile + ".tmp")} && ` +
+    `mv -f ${shellEscape(doneFile + ".tmp")} ${shellEscape(doneFile)}; ` +
     `echo '${head}''${tail}${nonce}_'"$__pi_rc"'__'`
   );
 }
 
-export function doneMarkerRegex(nonce: string): RegExp {
+/** Marker for one launch; without a nonce, matches any launch's marker. */
+export function doneMarkerRegex(nonce = "\\w+?"): RegExp {
   return new RegExp(MARKER_PREFIX + nonce + "_(\\d+)__");
 }
 
@@ -449,10 +478,10 @@ export function closeSurface(surface: string): void {
 
 export interface PollResult {
   /** How the subagent exited. "pane-gone" = the pane vanished without any completion signal. */
-  reason: "done" | "sentinel" | "error" | "pane-gone";
+  reason: "done" | "sentinel" | "error" | "pane-gone" | "tmux-unreachable";
   /** Shell exit code (from done file / marker). 0 for file-based exits; 1 for pane-gone. */
   exitCode: number;
-  /** Error message if reason is "error" or "pane-gone". */
+  /** Error message if reason is "error", "pane-gone" or "tmux-unreachable". */
   errorMessage?: string;
 }
 
@@ -477,7 +506,7 @@ function interpretExitSidecar(data: any): PollResult {
 
 export interface PollDeps {
   readScreen: (surface: string, lines: number) => Promise<string>;
-  paneExists: (surface: string) => boolean;
+  paneState: (surface: string) => PaneState;
 }
 
 function checkExitSidecar(sessionFile?: string): PollResult | null {
@@ -497,13 +526,19 @@ function checkDoneFile(doneFile?: string): PollResult | null {
   if (!doneFile) return null;
   try {
     if (existsSync(doneFile)) {
-      const code = Number.parseInt(readFileSync(doneFile, "utf-8").trim(), 10);
+      const raw = readFileSync(doneFile, "utf-8").trim();
+      // Empty = trailer still writing (or a partial file); try again next tick.
+      if (raw === "") return null;
+      const code = Number.parseInt(raw, 10);
       rmSync(doneFile, { force: true });
       return { reason: "sentinel", exitCode: Number.isFinite(code) ? code : 1 };
     }
   } catch {}
   return null;
 }
+
+/** Consecutive "unknown" pane checks before pollForExit gives up (~30 s at 1 s interval). */
+export const TMUX_UNREACHABLE_CHECKS = 30;
 
 export const __pollForExitTest__ = { interpretExitSidecar };
 
@@ -512,6 +547,8 @@ export const __pollForExitTest__ = { interpretExitSidecar };
  * → Claude sentinel → pane existence → screen marker fallback. A pane missing
  * on two consecutive checks (with no completion file appearing) yields
  * reason "pane-gone", so a killed pane can never cause an infinite loop.
+ * Checks where tmux itself errors count as neither; if tmux stays unreachable
+ * for TMUX_UNREACHABLE_CHECKS checks in a row the result is "tmux-unreachable".
  */
 export async function pollForExit(
   surface: string,
@@ -526,11 +563,12 @@ export async function pollForExit(
     doneNonce?: string;
     onTick?: (elapsed: number) => void;
   },
-  deps: PollDeps = { readScreen: readScreenAsync, paneExists },
+  deps: PollDeps = { readScreen: readScreenAsync, paneState },
 ): Promise<PollResult> {
   const start = Date.now();
   const markerRe = options.doneNonce ? doneMarkerRegex(options.doneNonce) : null;
   let missingChecks = 0;
+  let unknownChecks = 0;
 
   for (;;) {
     if (signal.aborted) {
@@ -549,7 +587,18 @@ export async function pollForExit(
       } catch {}
     }
 
-    if (deps.paneExists(surface)) {
+    const state = deps.paneState(surface);
+    if (state === "unknown") {
+      // tmux hiccup: neither a miss nor a sighting.
+      if (++unknownChecks >= TMUX_UNREACHABLE_CHECKS) {
+        return {
+          reason: "tmux-unreachable",
+          exitCode: 1,
+          errorMessage: `tmux was unreachable for ${unknownChecks} consecutive checks while watching pane ${surface}; giving up on this subagent.`,
+        };
+      }
+    } else if (state === "present") {
+      unknownChecks = 0;
       missingChecks = 0;
       // Slow path: screen marker (covers a done file that could not be written).
       if (markerRe) {
@@ -557,19 +606,22 @@ export async function pollForExit(
           const screen = await deps.readScreen(surface, 5);
           const match = screen.match(markerRe);
           if (match) {
-            if (options.doneFile) rmSync(options.doneFile, { force: true });
+            // The caller (watchSubagent) removes any done file left behind.
             return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
           }
         } catch {}
       }
-    } else if (++missingChecks >= 2) {
-      const late = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
-      if (late) return late;
-      return {
-        reason: "pane-gone",
-        exitCode: 1,
-        errorMessage: `Subagent pane ${surface} disappeared before the subagent signalled completion (killed or closed).`,
-      };
+    } else {
+      unknownChecks = 0;
+      if (++missingChecks >= 2) {
+        const late = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+        if (late) return late;
+        return {
+          reason: "pane-gone",
+          exitCode: 1,
+          errorMessage: `Subagent pane ${surface} disappeared before the subagent signalled completion (killed or closed).`,
+        };
+      }
     }
 
     const elapsed = Math.floor((Date.now() - start) / 1000);

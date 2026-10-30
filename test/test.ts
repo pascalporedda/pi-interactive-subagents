@@ -63,11 +63,15 @@ import {
   doneMarkerRegex,
   doneFileForScript,
   generateDoneNonce,
+  resolveRoot,
+  TMUX_UNREACHABLE_CHECKS,
+  type PaneState,
 } from "../pi-extension/subagents/tmux.ts";
 import {
   decidePlacement,
   nextOverflowWindowName,
   isRootOrchestrator,
+  currentDepth,
   parsePaneConfig,
   loadPaneLimits,
 } from "../pi-extension/subagents/placement.ts";
@@ -2786,7 +2790,7 @@ describe("pollForExit", () => {
   it("returns pane-gone after two consecutive missing checks", async () => {
     let checks = 0;
     const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
-      paneExists: () => (checks++, false),
+      paneState: () => (checks++, "absent"),
       readScreen: async () => "",
     });
     assert.equal(result.reason, "pane-gone");
@@ -2796,7 +2800,7 @@ describe("pollForExit", () => {
   it("does not report pane-gone on a single transient miss", async () => {
     let n = 0;
     const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
-      paneExists: () => n++ !== 0,
+      paneState: () => (n++ !== 0 ? "present" : "absent"),
       readScreen: async () => (n > 2 ? `${MARKER_PREFIX}nabc_3__` : ""),
     });
     assert.deepEqual(result, { reason: "sentinel", exitCode: 3 });
@@ -2812,7 +2816,7 @@ describe("pollForExit", () => {
       doneNonce: "nabc",
       onTick: () => { if (++ticks === 2) writeFileSync(doneFile, "7\n"); },
     }, {
-      paneExists: () => true,
+      paneState: () => "present",
       readScreen: async () => `${MARKER_PREFIX}nzzz_0__`,
     });
     assert.deepEqual(result, { reason: "sentinel", exitCode: 7 });
@@ -2825,10 +2829,86 @@ describe("pollForExit", () => {
     const doneFile = join(dir, "w.done");
     let checks = 0;
     const result = await pollForExit("%9", signal, { interval: 1, doneFile }, {
-      paneExists: () => { if (++checks === 2) writeFileSync(doneFile, "0"); return false; },
+      paneState: () => { if (++checks === 2) writeFileSync(doneFile, "0"); return "absent"; },
       readScreen: async () => "",
     });
     assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("does not count tmux errors as misses", async () => {
+    // absent, unknown x5, absent: the unknowns neither reach pane-gone nor reset the miss count.
+    const states: PaneState[] = ["absent", "unknown", "unknown", "unknown", "unknown", "unknown", "absent"];
+    let i = 0;
+    const result = await pollForExit("%9", signal, { interval: 1 }, {
+      paneState: () => states[i++],
+      readScreen: async () => "",
+    });
+    assert.equal(result.reason, "pane-gone");
+    assert.equal(i, states.length);
+  });
+
+  it("gives up with tmux-unreachable after prolonged tmux errors", async () => {
+    let i = 0;
+    const result = await pollForExit("%9", signal, { interval: 1 }, {
+      paneState: () => (i++, "unknown"),
+      readScreen: async () => "",
+    });
+    assert.equal(result.reason, "tmux-unreachable");
+    assert.equal(result.exitCode, 1);
+    assert.match(result.errorMessage ?? "", /tmux was unreachable/);
+    assert.equal(i, TMUX_UNREACHABLE_CHECKS);
+  });
+
+  it("treats an empty done file as not yet written", async () => {
+    const dir = createTestDir();
+    const doneFile = join(dir, "w.done");
+    writeFileSync(doneFile, "");
+    let ticks = 0;
+    const result = await pollForExit("%9", signal, {
+      interval: 1,
+      doneFile,
+      onTick: () => {
+        ticks++;
+        assert.equal(existsSync(doneFile), true);
+        if (ticks === 3) writeFileSync(doneFile, "5\n");
+      },
+    }, {
+      paneState: () => "present",
+      readScreen: async () => "",
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 5 });
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("resolveRoot", () => {
+  const panes: Record<string, string> = { "%1": "%1\t@1\t$1", "%5": "%5\t@3\t$1" };
+  const display = (target: string | undefined) => (target ? (panes[target] ?? "") : "%7\t@4\t$1");
+
+  it("uses a live root pane for key and window", () => {
+    assert.deepEqual(resolveRoot({ PI_SUBAGENT_ROOT_PANE: "%1", TMUX_PANE: "%5" }, display), {
+      rootPane: "%1", windowId: "@1", sessionId: "$1",
+    });
+  });
+
+  it("keeps a dead root pane as the pool key, locating via TMUX_PANE or the client", () => {
+    assert.deepEqual(resolveRoot({ PI_SUBAGENT_ROOT_PANE: "%0", TMUX_PANE: "%5" }, display), {
+      rootPane: "%0", windowId: "@3", sessionId: "$1",
+    });
+    assert.deepEqual(resolveRoot({ PI_SUBAGENT_ROOT_PANE: "%0" }, display), {
+      rootPane: "%0", windowId: "@4", sessionId: "$1",
+    });
+  });
+
+  it("falls back to this pane as root when no root is given", () => {
+    assert.deepEqual(resolveRoot({ TMUX_PANE: "%5" }, display), { rootPane: "%5", windowId: "@3", sessionId: "$1" });
+  });
+
+  it("depth helper drives the root check", () => {
+    assert.equal(currentDepth({}), 0);
+    assert.equal(currentDepth({ PI_SUBAGENT_DEPTH: "x" }), 0);
+    assert.equal(currentDepth({ PI_SUBAGENT_DEPTH: "2" }), 2);
+    assert.equal(isRootOrchestrator({ PI_SUBAGENT_ROOT_PANE: "%0", PI_SUBAGENT_DEPTH: "1" }), false);
   });
 });

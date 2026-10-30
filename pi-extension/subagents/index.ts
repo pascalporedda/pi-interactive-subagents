@@ -20,9 +20,8 @@ import {
   muxSetupHint,
   createSubagentSurface,
   describeSurface,
-  buildExitTrailer,
-  generateDoneNonce,
-  doneFileForScript,
+  prepareExitTrailer,
+  doneMarkerRegex,
   sendCommand,
   sendLongCommand,
   pollForExit,
@@ -30,6 +29,7 @@ import {
   shellEscape,
   readScreen,
 } from "./tmux.ts";
+import { currentDepth } from "./placement.ts";
 
 import {
   countSessionEntryLines,
@@ -1214,6 +1214,18 @@ function startWidgetRefresh() {
  * Root orchestrator pane id handed to children via PI_SUBAGENT_ROOT_PANE so
  * nested subagents share (only) their root's overflow pool.
  */
+/** File-name-safe slug of a subagent name; `fallback` when nothing usable remains. */
+function slugifyName(name: string | undefined, fallback: string): string {
+  return (
+    (name ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, "")
+      .replace(/\s+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "") || fallback
+  );
+}
+
 function subagentRootPane(fallback: string): string {
   return process.env.PI_SUBAGENT_ROOT_PANE || process.env.TMUX_PANE || fallback;
 }
@@ -1260,7 +1272,6 @@ async function launchSubagent(
   const created = surfacePreCreated ? null : createSubagentSurface({ cwd: ctx.cwd });
   const surface = options?.surface ?? created!.pane;
   const location = created ? describeSurface(created) : undefined;
-  const doneNonce = generateDoneNonce();
   if (!surfacePreCreated) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
@@ -1328,15 +1339,9 @@ async function launchSubagent(
 
     const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
-    const launchScriptName = `${(params.name || "subagent")
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "")
-      .replace(/\s+/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
-    const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
-    const doneFile = doneFileForScript(launchScriptFile);
-    const command = `${cdPrefix}${cmdParts.join(" ")}${buildExitTrailer(doneNonce, doneFile)}`;
+    const launchScriptFile = join(artifactDir, "subagent-scripts", `${slugifyName(params.name, "subagent")}-${id}.sh`);
+    const { doneNonce, doneFile, trailer } = prepareExitTrailer(launchScriptFile);
+    const command = `${cdPrefix}${cmdParts.join(" ")}${trailer}`;
 
     sendLongCommand(surface, command, {
       scriptPath: launchScriptFile,
@@ -1440,8 +1445,7 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_ROOT_PANE=${shellEscape(subagentRootPane(surface))}`);
   // Depth for nested-spawn detection (bash-guard branches on this): the child
   // is always at least one level deeper than this process.
-  const parentDepth = Number.parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
-  envParts.push(`PI_SUBAGENT_DEPTH=${shellEscape(String(Number.isFinite(parentDepth) ? parentDepth + 1 : 1))}`);
+  envParts.push(`PI_SUBAGENT_DEPTH=${shellEscape(String(currentDepth() + 1))}`);
   // Run bash-guard's headless floor in "loose" mode: subagents are autonomous,
   // so only the truly unrecoverable patterns (recursive rm, disk wipes) are
   // hard-blocked — not sudo, pipes, git, or other routine operations.
@@ -1457,13 +1461,7 @@ async function launchSubagent(
     taskArg = fullTask;
   } else {
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const safeName = params.name
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "") // strip everything except alphanumeric, spaces, hyphens
-      .replace(/\s+/g, "-") // spaces to hyphens
-      .replace(/-+/g, "-") // collapse multiple hyphens
-      .replace(/^-|-$/g, ""); // trim leading/trailing hyphens
-    const artifactName = `context/${safeName || "subagent"}-${timestamp}.md`;
+    const artifactName = `context/${slugifyName(params.name, "subagent")}-${timestamp}.md`;
     const artifactPath = join(artifactDir, artifactName);
     mkdirSync(dirname(artifactPath), { recursive: true });
     writeFileSync(artifactPath, fullTask, "utf8");
@@ -1483,15 +1481,9 @@ async function launchSubagent(
   const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const launchScriptName = `${(params.name || "subagent")
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
-  const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
-  const doneFile = doneFileForScript(launchScriptFile);
-  const command = `${piCommand}${buildExitTrailer(doneNonce, doneFile)}`;
+  const launchScriptFile = join(artifactDir, "subagent-scripts", `${slugifyName(params.name, "subagent")}-${id}.sh`);
+  const { doneNonce, doneFile, trailer } = prepareExitTrailer(launchScriptFile);
+  const command = `${piCommand}${trailer}`;
   sendLongCommand(surface, command, {
     scriptPath: launchScriptFile,
     scriptPreamble: [
@@ -1624,8 +1616,8 @@ async function watchSubagent(
     if (running.doneFile) rmSync(running.doneFile, { force: true });
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
-    if (result.reason === "pane-gone") {
-      // Pane was killed/closed without a completion signal: report an error
+    if (result.reason === "pane-gone" || result.reason === "tmux-unreachable") {
+      // Pane was killed/closed (or tmux stopped answering) without a completion signal: report an error
       // (with whatever the agent last said) instead of waiting forever.
       runningSubagents.delete(running.id);
       const lastMessage =
@@ -1640,7 +1632,7 @@ async function watchSubagent(
         sessionFile,
         exitCode: 1,
         elapsed,
-        error: "pane-gone",
+        error: result.reason,
       };
     }
 
@@ -1657,7 +1649,7 @@ async function watchSubagent(
       if (!summary) {
         try {
           summary = readScreen(surface, 200)
-            .replace(/__SUBAGENT_DONE_\w+?_\d+__/, "")
+            .replace(doneMarkerRegex(), "")
             .trimEnd();
         } catch {}
       }
@@ -2255,7 +2247,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const createdSurface = createSubagentSurface({ cwd: ctx.cwd });
         const surface = createdSurface.pane;
-        const resumeDoneNonce = generateDoneNonce();
         await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
         // Build pi resume command
@@ -2279,12 +2270,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           resumeMsgFile = join(
             artifactDir,
             "subagent-resume",
-            `${name
-              .toLowerCase()
-              .replace(/[^a-z0-9\s-]/g, "")
-              .replace(/\s+/g, "-")
-              .replace(/-+/g, "-")
-              .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
+            `${slugifyName(name, "resume")}-${msgTimestamp}.md`,
           );
           mkdirSync(dirname(resumeMsgFile), { recursive: true });
           writeFileSync(resumeMsgFile, message, "utf8");
@@ -2310,13 +2296,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ROOT_PANE=${shellEscape(subagentRootPane(surface))}`);
-        // Replay the sandbox's depth + bash-guard mode so a resumed subagent
-        // keeps the same nested-spawn detection and loose hard-block floor it
-        // originally ran with.
-        const resumeParentDepth = Number.parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
-        resumeEnvParts.push(
-          `PI_SUBAGENT_DEPTH=${shellEscape(String(Number.isFinite(resumeParentDepth) ? resumeParentDepth + 1 : 1))}`,
-        );
+        // The resumed subagent runs one level below the resumer (resumer depth + 1,
+        // not its original depth), plus the loose bash-guard hard-block floor.
+        resumeEnvParts.push(`PI_SUBAGENT_DEPTH=${shellEscape(String(currentDepth() + 1))}`);
         resumeEnvParts.push(`PI_BASH_GUARD_MODE=loose`);
         if (autoExit) {
           resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
@@ -2330,15 +2312,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
-          `${name
-            .toLowerCase()
-            .replace(/[^a-z0-9\s-]/g, "")
-            .replace(/\s+/g, "-")
-            .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
+          `${slugifyName(name, "resume")}-resume-${Date.now()}.sh`,
         );
-        const resumeDoneFile = doneFileForScript(launchScriptFile);
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${buildExitTrailer(resumeDoneNonce, resumeDoneFile)}`;
+        const {
+          doneNonce: resumeDoneNonce,
+          doneFile: resumeDoneFile,
+          trailer: resumeTrailer,
+        } = prepareExitTrailer(launchScriptFile);
+        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${resumeTrailer}`;
         sendLongCommand(surface, command, {
           scriptPath: launchScriptFile,
           scriptPreamble: [

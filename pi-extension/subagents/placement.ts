@@ -65,8 +65,13 @@ export function nextOverflowWindowName(existingNames: string[]): string {
 export function isRootOrchestrator(env: NodeJS.ProcessEnv = process.env): boolean {
   // PI_SUBAGENT_DEPTH is set on every pi subagent launch and resume (>= 1).
   // PI_SUBAGENT_SURFACE is only set on fresh launches, so depth is the reliable signal.
+  return !(currentDepth(env) >= 1);
+}
+
+/** Subagent nesting depth of this process (PI_SUBAGENT_DEPTH; 0 when unset or invalid). */
+export function currentDepth(env: NodeJS.ProcessEnv = process.env): number {
   const depth = Number.parseInt(env.PI_SUBAGENT_DEPTH ?? "0", 10);
-  return !(Number.isFinite(depth) && depth >= 1);
+  return Number.isFinite(depth) ? depth : 0;
 }
 
 // ── Config ──

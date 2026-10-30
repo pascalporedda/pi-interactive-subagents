@@ -31,7 +31,7 @@ export PI_SUBAGENT_MAX_PARENT_PANES=0       # 0 = always use overflow windows
 export PI_SUBAGENT_MAX_PANES_PER_WINDOW=6
 ```
 
-Completion is detected via a per-launch done file (`<artifacts>/subagent-scripts/<name>-<id>.done`, written by the launch script with the exit code), with a per-launch nonce screen marker as fallback. If a subagent's pane is killed or closed, the orchestrator receives an error result (including the last assistant message) instead of waiting forever.
+Completion is detected via a per-launch done file (`<artifacts>/subagent-scripts/<name>-<id>.done`, written by the launch script with the exit code), with a per-launch nonce screen marker as fallback. If a subagent's pane is killed or closed, the orchestrator receives an error result (including the last assistant message) instead of waiting forever. The same happens if the tmux server stays unreachable for ~30 consecutive checks (`tmux-unreachable`); brief tmux hiccups are ignored.
 
 If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
 
