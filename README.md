@@ -17,7 +17,21 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux p
 
 Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
 
-Panes are kept evenly sized: the extension re-applies an `even-horizontal` layout after every spawn and exit (debounced). The layout is a single constant, `SUBAGENT_TMUX_LAYOUT` in `pi-extension/subagents/tmux.ts` — change it to any named tmux layout (`main-vertical`, `tiled`, …).
+Pane placement keeps the orchestrator usable with many subagents:
+
+- The root orchestrator's first **N** live subagents (default 3) split beside it in its own window (`even-horizontal` layout, re-applied after every spawn/exit).
+- Further subagents go to background windows in the same tmux session named `subagents-1`, `subagents-2`, … with up to **M** panes each (default 4, `tiled` layout). They are created with `new-window -d`, so focus never jumps; a window closes when its last pane exits. The launch result says where a subagent landed (e.g. `in window subagents-2`).
+- Nested subagents never split next to their parent; they always use the overflow pool of their root orchestrator (passed down via `PI_SUBAGENT_ROOT_PANE`), so separate orchestrators in one session never mix pools.
+- If a split fails (e.g. `no space for a new pane`), the subagent falls back to an overflow window.
+
+State lives in tmux user options (`@pi_subagent` on panes, `@pi_subagent_pool` on overflow windows). Configure N/M in `config.json` (`panes.maxParentPanes`, `panes.maxPanesPerWindow`, see `config.json.example`) or via env, which wins:
+
+```bash
+export PI_SUBAGENT_MAX_PARENT_PANES=0       # 0 = always use overflow windows
+export PI_SUBAGENT_MAX_PANES_PER_WINDOW=6
+```
+
+Completion is detected via a per-launch done file (`<artifacts>/subagent-scripts/<name>-<id>.done`, written by the launch script with the exit code), with a per-launch nonce screen marker as fallback. If a subagent's pane is killed or closed, the orchestrator receives an error result (including the last assistant message) instead of waiting forever.
 
 If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
 

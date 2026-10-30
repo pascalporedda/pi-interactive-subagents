@@ -12,12 +12,17 @@ import {
   mkdirSync,
   copyFileSync,
   unlinkSync,
+  rmSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
   isMuxAvailable,
   muxSetupHint,
-  createSurface,
+  createSubagentSurface,
+  describeSurface,
+  buildExitTrailer,
+  generateDoneNonce,
+  doneFileForScript,
   sendCommand,
   sendLongCommand,
   pollForExit,
@@ -644,6 +649,12 @@ interface RunningSubagent {
   abortController?: AbortController;
   cli?: string;
   sentinelFile?: string;
+  /** Per-launch done file written by the launch script's exit trailer. */
+  doneFile?: string;
+  /** Per-launch nonce for the screen-marker fallback (never exported to the child). */
+  doneNonce?: string;
+  /** Short description of where the pane landed, e.g. "in window subagents-2 (pane %7)". */
+  location?: string;
   statusState: SubagentStatusState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
@@ -1199,6 +1210,14 @@ function startWidgetRefresh() {
  *
  * Call watchSubagent() on the returned object to observe completion.
  */
+/**
+ * Root orchestrator pane id handed to children via PI_SUBAGENT_ROOT_PANE so
+ * nested subagents share (only) their root's overflow pool.
+ */
+function subagentRootPane(fallback: string): string {
+  return process.env.PI_SUBAGENT_ROOT_PANE || process.env.TMUX_PANE || fallback;
+}
+
 async function launchSubagent(
   params: typeof SubagentParams.static,
   ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
@@ -1238,7 +1257,10 @@ async function launchSubagent(
   // Use pre-created surface (parallel mode) or create a new one.
   // For new surfaces, pause briefly so the shell is ready before sending the command.
   const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSurface(params.name);
+  const created = surfacePreCreated ? null : createSubagentSurface({ cwd: ctx.cwd });
+  const surface = options?.surface ?? created!.pane;
+  const location = created ? describeSurface(created) : undefined;
+  const doneNonce = generateDoneNonce();
   if (!surfacePreCreated) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
@@ -1305,7 +1327,6 @@ async function launchSubagent(
     cmdParts.push(shellEscape(params.task));
 
     const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
 
     const launchScriptName = `${(params.name || "subagent")
       .toLowerCase()
@@ -1314,6 +1335,8 @@ async function launchSubagent(
       .replace(/-+/g, "-")
       .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
     const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
+    const doneFile = doneFileForScript(launchScriptFile);
+    const command = `${cdPrefix}${cmdParts.join(" ")}${buildExitTrailer(doneNonce, doneFile)}`;
 
     sendLongCommand(surface, command, {
       scriptPath: launchScriptFile,
@@ -1335,6 +1358,9 @@ async function launchSubagent(
       launchScriptFile,
       cli: "claude",
       sentinelFile,
+      doneFile,
+      doneNonce,
+      location,
       interactive: effectiveInteractive,
       statusState: createStatusState({
         source: "claude",
@@ -1411,6 +1437,7 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
   envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+  envParts.push(`PI_SUBAGENT_ROOT_PANE=${shellEscape(subagentRootPane(surface))}`);
   // Depth for nested-spawn detection (bash-guard branches on this): the child
   // is always at least one level deeper than this process.
   const parentDepth = Number.parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
@@ -1456,7 +1483,6 @@ async function launchSubagent(
   const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const command = `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, "")
@@ -1464,6 +1490,8 @@ async function launchSubagent(
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
   const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
+  const doneFile = doneFileForScript(launchScriptFile);
+  const command = `${piCommand}${buildExitTrailer(doneNonce, doneFile)}`;
   sendLongCommand(surface, command, {
     scriptPath: launchScriptFile,
     scriptPreamble: [
@@ -1484,6 +1512,9 @@ async function launchSubagent(
     sessionFile: subagentSessionFile,
     launchScriptFile,
     activityFile,
+    doneFile,
+    doneNonce,
+    location,
     interactive: effectiveInteractive,
     statusState: createStatusState({
       source: "pi",
@@ -1563,6 +1594,13 @@ function deliverPendingQuestion(running: RunningSubagent): void {
   );
 }
 
+/** Pane cleanup must never flip a successful result into a failure. */
+function safeCloseSurface(surface: string): void {
+  try {
+    closeSurface(surface);
+  } catch {}
+}
+
 async function watchSubagent(
   running: RunningSubagent,
   signal: AbortSignal,
@@ -1574,13 +1612,37 @@ async function watchSubagent(
       interval: 1000,
       sessionFile,
       sentinelFile: running.sentinelFile,
+      doneFile: running.doneFile,
+      doneNonce: running.doneNonce,
       onTick() {
         observeRunningSubagent(running);
         deliverPendingQuestion(running);
       },
     });
 
+    // The done file may still appear after an .exit-sidecar completion; never leave it behind.
+    if (running.doneFile) rmSync(running.doneFile, { force: true });
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
+
+    if (result.reason === "pane-gone") {
+      // Pane was killed/closed without a completion signal: report an error
+      // (with whatever the agent last said) instead of waiting forever.
+      runningSubagents.delete(running.id);
+      const lastMessage =
+        running.cli !== "claude" && existsSync(sessionFile)
+          ? findLastAssistantMessage(getNewEntries(sessionFile, 0))
+          : null;
+      const reason = result.errorMessage ?? "Subagent pane disappeared.";
+      return {
+        name,
+        task,
+        summary: lastMessage ? `${reason}\n\nLast assistant message:\n${lastMessage}` : reason,
+        sessionFile,
+        exitCode: 1,
+        elapsed,
+        error: "pane-gone",
+      };
+    }
 
     if (running.cli === "claude") {
       // Claude Code result extraction
@@ -1593,9 +1655,11 @@ async function watchSubagent(
       }
 
       if (!summary) {
-        summary = readScreen(surface, 200)
-          .replace(/__SUBAGENT_DONE_\d+__/, "")
-          .trimEnd();
+        try {
+          summary = readScreen(surface, 200)
+            .replace(/__SUBAGENT_DONE_\w+?_\d+__/, "")
+            .trimEnd();
+        } catch {}
       }
 
       if (!summary) {
@@ -1612,7 +1676,7 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      closeSurface(surface);
+      safeCloseSurface(surface);
       runningSubagents.delete(running.id);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
@@ -1640,7 +1704,7 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    closeSurface(surface);
+    safeCloseSurface(surface);
     runningSubagents.delete(running.id);
 
     return {
@@ -1655,9 +1719,7 @@ async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
-    try {
-      closeSurface(surface);
-    } catch {}
+    safeCloseSurface(surface);
     runningSubagents.delete(running.id);
 
     if (signal.aborted) {
@@ -1912,7 +1974,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             {
               type: "text",
               text:
-                `Sub-agent "${params.name}" launched and is now running in the background. ` +
+                `Sub-agent "${params.name}" launched${running.location ? ` ${running.location}` : ""} and is now running in the background. ` +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -2191,7 +2253,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // transcript doesn't block the UI.
         const entryCountBefore = countSessionEntryLines(sessionPath);
 
-        const surface = createSurface(name);
+        const createdSurface = createSubagentSurface({ cwd: ctx.cwd });
+        const surface = createdSurface.pane;
+        const resumeDoneNonce = generateDoneNonce();
         await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
         // Build pi resume command
@@ -2245,6 +2309,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
+        resumeEnvParts.push(`PI_SUBAGENT_ROOT_PANE=${shellEscape(subagentRootPane(surface))}`);
         // Replay the sandbox's depth + bash-guard mode so a resumed subagent
         // keeps the same nested-spawn detection and loose hard-block floor it
         // originally ran with.
@@ -2262,7 +2327,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // operate where they did before.
         const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
 
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
@@ -2273,6 +2337,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             .replace(/-+/g, "-")
             .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
         );
+        const resumeDoneFile = doneFileForScript(launchScriptFile);
+        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${buildExitTrailer(resumeDoneNonce, resumeDoneFile)}`;
         sendLongCommand(surface, command, {
           scriptPath: launchScriptFile,
           scriptPreamble: [
@@ -2294,6 +2360,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           sessionFile: sessionPath,
           launchScriptFile,
           activityFile,
+          doneFile: resumeDoneFile,
+          doneNonce: resumeDoneNonce,
+          location: describeSurface(createdSurface),
           interactive,
           statusState: createStatusState({
             source: "pi",
@@ -2356,7 +2425,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           });
 
         return {
-          content: [{ type: "text", text: `Session "${name}" resumed.` }],
+          content: [{ type: "text", text: `Session "${name}" resumed ${running.location ?? ""}.` }],
           details: {
             id,
             name,

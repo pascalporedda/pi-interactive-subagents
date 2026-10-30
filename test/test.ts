@@ -56,7 +56,21 @@ import {
   runningChildrenCount,
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
-import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
+import {
+  __pollForExitTest__,
+  pollForExit,
+  buildExitTrailer,
+  doneMarkerRegex,
+  doneFileForScript,
+  generateDoneNonce,
+} from "../pi-extension/subagents/tmux.ts";
+import {
+  decidePlacement,
+  nextOverflowWindowName,
+  isRootOrchestrator,
+  parsePaneConfig,
+  loadPaneLimits,
+} from "../pi-extension/subagents/placement.ts";
 
 // --- Helpers ---
 
@@ -2674,5 +2688,147 @@ describe("tmux.ts", () => {
       // Inside single quotes, everything is literal
       assert.ok(escaped.includes("$world"));
     });
+  });
+});
+
+// Built from parts so the literal marker never appears in source or output.
+const MARKER_PREFIX = "__SUBAGENT_" + "DONE_";
+
+describe("decidePlacement", () => {
+  const base = { maxParentPanes: 3, maxPanesPerWindow: 4, overflowWindows: [] as { windowId: string; panes: number }[] };
+
+  it("splits beside the root orchestrator while under N", () => {
+    assert.deepEqual(decidePlacement({ ...base, isRoot: true, parentWindowSubagentPanes: 2 }), { kind: "parent" });
+  });
+
+  it("overflows once N parent panes are live", () => {
+    assert.deepEqual(decidePlacement({ ...base, isRoot: true, parentWindowSubagentPanes: 3 }), { kind: "new-window" });
+  });
+
+  it("fills the first overflow window with room, then opens a new one", () => {
+    const overflowWindows = [{ windowId: "@1", panes: 4 }, { windowId: "@2", panes: 1 }];
+    assert.deepEqual(
+      decidePlacement({ ...base, overflowWindows, isRoot: true, parentWindowSubagentPanes: 3 }),
+      { kind: "overflow", windowId: "@2" },
+    );
+    assert.deepEqual(
+      decidePlacement({ ...base, overflowWindows: [{ windowId: "@1", panes: 4 }], isRoot: true, parentWindowSubagentPanes: 3 }),
+      { kind: "new-window" },
+    );
+  });
+
+  it("never places nested subagents beside their parent", () => {
+    assert.deepEqual(decidePlacement({ ...base, isRoot: false, parentWindowSubagentPanes: 0 }), { kind: "new-window" });
+  });
+
+  it("N=0 always overflows", () => {
+    assert.deepEqual(
+      decidePlacement({ ...base, maxParentPanes: 0, isRoot: true, parentWindowSubagentPanes: 0 }),
+      { kind: "new-window" },
+    );
+  });
+
+  it("names overflow windows with the lowest free index", () => {
+    assert.equal(nextOverflowWindowName(["zsh"]), "subagents-1");
+    assert.equal(nextOverflowWindowName(["subagents-1", "subagents-3"]), "subagents-2");
+  });
+
+  it("detects root vs nested via PI_SUBAGENT_DEPTH", () => {
+    assert.equal(isRootOrchestrator({}), true);
+    assert.equal(isRootOrchestrator({ PI_SUBAGENT_DEPTH: "0" }), true);
+    assert.equal(isRootOrchestrator({ PI_SUBAGENT_DEPTH: "2" }), false);
+  });
+});
+
+describe("pane limits config", () => {
+  it("parses and validates the panes section", () => {
+    assert.deepEqual(parsePaneConfig({ status: {} }), {});
+    assert.deepEqual(parsePaneConfig({ panes: { maxParentPanes: 0, maxPanesPerWindow: 6 } }), {
+      maxParentPanes: 0,
+      maxPanesPerWindow: 6,
+    });
+    assert.throws(() => parsePaneConfig({ panes: { maxPanesPerWindow: 0 } }));
+    assert.throws(() => parsePaneConfig({ panes: { bogus: 1 } }));
+  });
+
+  it("env overrides config, config overrides defaults", () => {
+    const dir = createTestDir();
+    const cfg = join(dir, "config.json");
+    writeFileSync(cfg, JSON.stringify({ panes: { maxParentPanes: 1 } }));
+    assert.deepEqual(loadPaneLimits({}, cfg, join(dir, "none")), { maxParentPanes: 1, maxPanesPerWindow: 4 });
+    assert.deepEqual(
+      loadPaneLimits({ PI_SUBAGENT_MAX_PARENT_PANES: "5", PI_SUBAGENT_MAX_PANES_PER_WINDOW: "2" }, cfg, join(dir, "none")),
+      { maxParentPanes: 5, maxPanesPerWindow: 2 },
+    );
+    assert.deepEqual(loadPaneLimits({}, join(dir, "a"), join(dir, "b")), { maxParentPanes: 3, maxPanesPerWindow: 4 });
+    assert.throws(() => loadPaneLimits({ PI_SUBAGENT_MAX_PARENT_PANES: "x" }, cfg, cfg));
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("exit trailer / marker", () => {
+  it("never contains the contiguous final marker and does not match the legacy format", () => {
+    const nonce = generateDoneNonce();
+    assert.match(nonce, /^[a-z]/);
+    const trailer = buildExitTrailer(nonce, "/tmp/x.done");
+    assert.equal(trailer.includes(MARKER_PREFIX + nonce), false);
+    const printed = `${MARKER_PREFIX}${nonce}_0__`;
+    assert.equal(doneMarkerRegex(nonce).exec(printed)?.[1], "0");
+    assert.equal(new RegExp(MARKER_PREFIX + "(\\d+)__").test(printed), false);
+    assert.equal(doneMarkerRegex("nother").test(printed), false);
+    assert.equal(doneFileForScript("/a/b/worker-1.sh"), "/a/b/worker-1.done");
+  });
+});
+
+describe("pollForExit", () => {
+  const signal = new AbortController().signal;
+
+  it("returns pane-gone after two consecutive missing checks", async () => {
+    let checks = 0;
+    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
+      paneExists: () => (checks++, false),
+      readScreen: async () => "",
+    });
+    assert.equal(result.reason, "pane-gone");
+    assert.equal(checks, 2);
+  });
+
+  it("does not report pane-gone on a single transient miss", async () => {
+    let n = 0;
+    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
+      paneExists: () => n++ !== 0,
+      readScreen: async () => (n > 2 ? `${MARKER_PREFIX}nabc_3__` : ""),
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 3 });
+  });
+
+  it("reads and removes the done file, ignoring foreign markers", async () => {
+    const dir = createTestDir();
+    const doneFile = join(dir, "w.done");
+    let ticks = 0;
+    const result = await pollForExit("%9", signal, {
+      interval: 1,
+      doneFile,
+      doneNonce: "nabc",
+      onTick: () => { if (++ticks === 2) writeFileSync(doneFile, "7\n"); },
+    }, {
+      paneExists: () => true,
+      readScreen: async () => `${MARKER_PREFIX}nzzz_0__`,
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 7 });
+    assert.equal(existsSync(doneFile), false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("prefers a done file that appears as the pane disappears", async () => {
+    const dir = createTestDir();
+    const doneFile = join(dir, "w.done");
+    let checks = 0;
+    const result = await pollForExit("%9", signal, { interval: 1, doneFile }, {
+      paneExists: () => { if (++checks === 2) writeFileSync(doneFile, "0"); return false; },
+      readScreen: async () => "",
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+    rmSync(dir, { recursive: true, force: true });
   });
 });

@@ -6,15 +6,21 @@
  * it, and poll for exit. Keeping the tmux calls isolated here means index.ts
  * stays testable without a multiplexer running.
  *
- * Panes are identified by tmux pane ids (e.g. `%12`). Splits always target
- * the parent pi's pane (`$TMUX_PANE`) so they follow the agent rather than
- * the user's focus.
+ * Panes are identified by tmux pane ids (e.g. `%12`). Placement (beside the
+ * root orchestrator vs. background overflow windows) is decided by
+ * placement.ts; creation never changes the user's focus.
  */
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  decidePlacement,
+  isRootOrchestrator,
+  loadPaneLimits,
+  nextOverflowWindowName,
+} from "./placement.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -67,60 +73,215 @@ export function shellEscape(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
-// ── Pane layout ──
+// ── Pane layout & placement ──
 
-/**
- * tmux layout applied to the subagent window to keep panes evenly sized.
- * Switchable: "even-horizontal" (equal columns, matches Ctrl+b Alt+1),
- * "main-vertical" (big main pane + tiled column), "tiled" (grid).
- */
-const SUBAGENT_TMUX_LAYOUT = "even-horizontal";
+/** Layout for the root orchestrator's own window (equal columns, Ctrl+b Alt+1). */
+export const PARENT_WINDOW_LAYOUT = "even-horizontal";
+/** Layout for background overflow windows (grid). */
+export const OVERFLOW_WINDOW_LAYOUT = "tiled";
 
-let rebalanceTimer: ReturnType<typeof setTimeout> | null = null;
+/** Pane user option tagging every subagent pane created by this extension. */
+const PANE_TAG = "@pi_subagent";
+/** Window user option on overflow windows; value = root orchestrator pane id. */
+const POOL_TAG = "@pi_subagent_pool";
 
-/**
- * Re-balance subagent panes so repeated splits don't leave them lopsided.
- * tmux halves the target pane on every split and dumps freed space onto a
- * neighbor on close, so without this panes drift to wildly uneven widths.
- * Applies SUBAGENT_TMUX_LAYOUT to the parent pi window. Debounced so a burst
- * of parallel spawns or staggered exits collapses into a single layout call,
- * and non-fatal: a cosmetic resize must never break spawning or watching.
- */
-function rebalanceSurfaces(hintPane?: string): void {
-  // Prefer the parent pi pane (stable; survives a closing subagent pane).
-  const target = process.env.TMUX_PANE ?? hintPane;
-  if (!target) return;
-  if (rebalanceTimer) clearTimeout(rebalanceTimer);
-  rebalanceTimer = setTimeout(() => {
-    rebalanceTimer = null;
-    try {
-      // -t <pane> resolves to that pane's window; does not change focus.
-      execFileSync("tmux", ["select-layout", "-t", target, SUBAGENT_TMUX_LAYOUT], {
-        encoding: "utf8",
-      });
-    } catch {
-      // Pane/window may be gone; balancing is best-effort.
-    }
-  }, 120);
+function tmux(args: string[]): string {
+  return execFileSync("tmux", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
-// ── Surface primitives ──
+const rebalanceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /**
- * Create a new pane for a subagent: a right split off the parent pi's pane,
- * so new panes follow the agent rather than the user's focus.
- * See https://github.com/HazAT/pi-interactive-subagents/issues/12
+ * Re-balance the panes of one window so repeated splits don't leave them
+ * lopsided (tmux halves the target pane on every split and dumps freed space
+ * onto a neighbor on close). Debounced per window so a burst of spawns or
+ * exits collapses into a single layout call, and non-fatal: a cosmetic resize
+ * must never break spawning or watching.
+ */
+function rebalanceWindow(windowId: string, layout: string): void {
+  const existing = rebalanceTimers.get(windowId);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    rebalanceTimers.delete(windowId);
+    try {
+      // -t <window> does not change focus.
+      tmux(["select-layout", "-t", windowId, layout]);
+    } catch {
+      // Window may be gone; balancing is best-effort.
+    }
+  }, 120);
+  timer.unref?.();
+  rebalanceTimers.set(windowId, timer);
+}
+
+function layoutForWindow(windowId: string): string {
+  try {
+    const pool = tmux(["display-message", "-p", "-t", windowId, `#{${POOL_TAG}}`]);
+    return pool ? OVERFLOW_WINDOW_LAYOUT : PARENT_WINDOW_LAYOUT;
+  } catch {
+    return PARENT_WINDOW_LAYOUT;
+  }
+}
+
+export interface SurfaceInfo {
+  /** tmux pane id, e.g. `%12`. */
+  pane: string;
+  windowId: string;
+  windowName: string;
+  /** "parent" = split beside the root orchestrator; "overflow" = background pool window. */
+  placement: "parent" | "overflow";
+}
+
+/** Short human description of where a subagent landed. */
+export function describeSurface(info: SurfaceInfo): string {
+  return info.placement === "parent"
+    ? `in pane ${info.pane} beside the orchestrator`
+    : `in window ${info.windowName} (pane ${info.pane})`;
+}
+
+/** Explicit existence check. `display-message -t <dead pane>` exits 0 with empty output on tmux 3.8, so list all panes instead. */
+export function paneExists(pane: string): boolean {
+  try {
+    return tmux(["list-panes", "-a", "-F", "#{pane_id}"]).split("\n").includes(pane);
+  } catch {
+    // tmux server unreachable: the pane is gone for our purposes.
+    return false;
+  }
+}
+
+function resolveRoot(env: NodeJS.ProcessEnv): { rootPane: string; windowId: string; sessionId: string } {
+  const candidates = [env.PI_SUBAGENT_ROOT_PANE, env.TMUX_PANE].filter((p): p is string => !!p);
+  for (const pane of candidates) {
+    try {
+      const out = tmux(["display-message", "-p", "-t", pane, "#{pane_id}\t#{window_id}\t#{session_id}"]);
+      const [id, windowId, sessionId] = out.split("\t");
+      // A dead pane id yields empty output with exit 0 — fall through.
+      if (id === pane && windowId && sessionId) return { rootPane: pane, windowId, sessionId };
+    } catch {}
+  }
+  const out = tmux(["display-message", "-p", "#{pane_id}\t#{window_id}\t#{session_id}"]);
+  const [rootPane, windowId, sessionId] = out.split("\t");
+  return { rootPane, windowId, sessionId };
+}
+
+function tagPane(pane: string): void {
+  try {
+    tmux(["set-option", "-p", "-t", pane, PANE_TAG, "1"]);
+  } catch {}
+}
+
+function splitInto(target: string, horizontal: boolean, cwd: string): string {
+  const args = ["split-window", "-d"];
+  if (horizontal) args.push("-h");
+  args.push("-t", target, "-c", cwd, "-P", "-F", "#{pane_id}");
+  const pane = tmux(args);
+  if (!pane.startsWith("%")) throw new Error(`Unexpected tmux split-window output: ${pane}`);
+  return pane;
+}
+
+function windowName(windowId: string): string {
+  try {
+    return tmux(["display-message", "-p", "-t", windowId, "#{window_name}"]);
+  } catch {
+    return windowId;
+  }
+}
+
+function newOverflowWindow(sessionId: string, rootPane: string, cwd: string): SurfaceInfo {
+  const names = tmux(["list-windows", "-t", sessionId, "-F", "#{window_name}"]).split("\n");
+  const name = nextOverflowWindowName(names);
+  // -d: never steal focus. -n disables automatic-rename for this window.
+  const out = tmux([
+    "new-window", "-d", "-t", `${sessionId}:`, "-n", name, "-c", cwd,
+    "-P", "-F", "#{pane_id}\t#{window_id}",
+  ]);
+  const [pane, windowId] = out.split("\t");
+  if (!pane?.startsWith("%") || !windowId) throw new Error(`Unexpected tmux new-window output: ${out}`);
+  try {
+    tmux(["set-option", "-w", "-t", windowId, POOL_TAG, rootPane]);
+    // Belt and braces: pi sets the terminal title; keep our name stable.
+    tmux(["set-option", "-w", "-t", windowId, "automatic-rename", "off"]);
+    tmux(["set-option", "-w", "-t", windowId, "allow-rename", "off"]);
+  } catch {}
+  return { pane, windowId, windowName: name, placement: "overflow" };
+}
+
+/**
+ * Create a pane for a subagent following the placement policy in
+ * placement.ts. All state (which panes are subagents, which windows form a
+ * root's overflow pool) lives in tmux user options, because the decision is
+ * made by different processes (root orchestrator and nested subagents).
  *
+ * Within one process this function is fully synchronous (execFileSync), so
+ * concurrent spawns are serialized by the JS event loop — no interleaving is
+ * possible. Across processes two spawns may race and overshoot a limit by one
+ * pane; that is acceptable (layouts still fit, and split failures fall back).
+ */
+export function createSubagentSurface(
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): SurfaceInfo {
+  requireTmux();
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const limits = loadPaneLimits(env);
+  const { rootPane, windowId: rootWindow, sessionId } = resolveRoot(env);
+
+  const paneRows = tmux(["list-panes", "-s", "-t", sessionId, "-F", `#{window_id}\t#{${PANE_TAG}}`]).split("\n");
+  const subagentPanes = new Map<string, number>();
+  for (const row of paneRows) {
+    const [win, tag] = row.split("\t");
+    if (tag === "1") subagentPanes.set(win, (subagentPanes.get(win) ?? 0) + 1);
+  }
+  const overflowWindows = tmux(["list-windows", "-t", sessionId, "-F", `#{window_id}\t#{${POOL_TAG}}`])
+    .split("\n")
+    .map((row) => row.split("\t"))
+    .filter(([, pool]) => pool === rootPane)
+    .map(([win]) => ({ windowId: win, panes: subagentPanes.get(win) ?? 0 }));
+
+  let decision = decidePlacement({
+    ...limits,
+    isRoot: isRootOrchestrator(env),
+    parentWindowSubagentPanes: subagentPanes.get(rootWindow) ?? 0,
+    overflowWindows,
+  });
+
+  let info: SurfaceInfo | null = null;
+  if (decision.kind === "parent") {
+    try {
+      const pane = splitInto(rootPane, true, cwd);
+      info = { pane, windowId: rootWindow, windowName: windowName(rootWindow), placement: "parent" };
+    } catch {
+      // e.g. "no space for a new pane" — fall back to the overflow pool.
+      decision = decidePlacement({ ...limits, isRoot: false, parentWindowSubagentPanes: 0, overflowWindows });
+    }
+  }
+  if (!info && decision.kind === "overflow") {
+    try {
+      const pane = splitInto(decision.windowId, false, cwd);
+      info = { pane, windowId: decision.windowId, windowName: windowName(decision.windowId), placement: "overflow" };
+    } catch {
+      // Window full or gone — open a fresh overflow window instead.
+    }
+  }
+  if (!info) info = newOverflowWindow(sessionId, rootPane, cwd);
+
+  tagPane(info.pane);
+  rebalanceWindow(info.windowId, info.placement === "parent" ? PARENT_WINDOW_LAYOUT : OVERFLOW_WINDOW_LAYOUT);
+  return info;
+}
+
+/**
+ * Create a new pane for a subagent (placement policy applied).
  * Returns the new pane id (e.g. `%12`).
  */
 export function createSurface(name: string): string {
   void name; // tmux panes are not named; the pi process inside shows its own title.
-  return createSurfaceSplit(name, "right", process.env.TMUX_PANE);
+  return createSubagentSurface().pane;
 }
 
 /**
  * Create a new split in the given direction from an optional source pane.
- * Returns the new pane id (e.g. `%12`).
+ * Low-level primitive (no placement policy). Returns the new pane id.
  */
 export function createSurfaceSplit(
   name: string,
@@ -142,15 +303,49 @@ export function createSurfaceSplit(
   if (fromSurface) {
     args.push("-t", fromSurface);
   }
-  args.push("-P", "-F", "#{pane_id}");
+  args.push("-P", "-F", "#{pane_id}\t#{window_id}");
 
-  const pane = execFileSync("tmux", args, { encoding: "utf8" }).trim();
+  const [pane, windowId] = tmux(args).split("\t");
   if (!pane.startsWith("%")) {
     throw new Error(`Unexpected tmux split-window output: ${pane}`);
   }
 
-  rebalanceSurfaces(pane);
+  rebalanceWindow(windowId, layoutForWindow(windowId));
   return pane;
+}
+
+// ── Exit trailer (done file + unique screen marker) ──
+
+/** Random per-launch nonce; starts with a letter so the marker never matches the legacy digits-only format. */
+export function generateDoneNonce(): string {
+  return "n" + Math.random().toString(36).slice(2, 10);
+}
+
+/** Per-launch done file: `<script>.sh` → `<script>.done`. */
+export function doneFileForScript(scriptPath: string): string {
+  return scriptPath.replace(/\.sh$/, "") + ".done";
+}
+
+const MARKER_PREFIX = "__SUBAGENT_" + "DONE_";
+
+/**
+ * Shell appended after the agent command: records the exit code in the done
+ * file, then prints the human-visible marker `<prefix><nonce>_<code>__`. The
+ * marker is assembled at runtime from separately quoted pieces so neither the
+ * script nor anything typed into the pane contains the final contiguous
+ * marker. The nonce stays in the parent (never exported to the child).
+ */
+export function buildExitTrailer(nonce: string, doneFile: string): string {
+  const head = MARKER_PREFIX.slice(0, 11);
+  const tail = MARKER_PREFIX.slice(11);
+  return (
+    `; __pi_rc=$?; printf '%s\\n' "$__pi_rc" > ${shellEscape(doneFile)}; ` +
+    `echo '${head}''${tail}${nonce}_'"$__pi_rc"'__'`
+  );
+}
+
+export function doneMarkerRegex(nonce: string): RegExp {
+  return new RegExp(MARKER_PREFIX + nonce + "_(\\d+)__");
 }
 
 /**
@@ -209,7 +404,7 @@ export function readScreen(surface: string, lines = 50): string {
   requireTmux();
   return execFileSync(
     "tmux",
-    ["capture-pane", "-p", "-t", surface, "-S", `-${Math.max(1, lines)}`],
+    ["capture-pane", "-p", "-J", "-t", surface, "-S", `-${Math.max(1, lines)}`],
     {
       encoding: "utf8",
     },
@@ -223,37 +418,48 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
   requireTmux();
   const { stdout } = await execFileAsync(
     "tmux",
-    ["capture-pane", "-p", "-t", surface, "-S", `-${Math.max(1, lines)}`],
+    ["capture-pane", "-p", "-J", "-t", surface, "-S", `-${Math.max(1, lines)}`],
     { encoding: "utf8" },
   );
   return stdout;
 }
 
 /**
- * Close a pane.
+ * Close a pane. Tolerates an already-gone pane (no throw). Re-balances the
+ * window the pane was closed from (window id captured before kill-pane).
  */
 export function closeSurface(surface: string): void {
   requireTmux();
-  execFileSync("tmux", ["kill-pane", "-t", surface], { encoding: "utf8" });
-  rebalanceSurfaces();
+  let windowId = "";
+  try {
+    windowId = tmux(["display-message", "-p", "-t", surface, "#{window_id}"]);
+  } catch {}
+  const layout = windowId ? layoutForWindow(windowId) : PARENT_WINDOW_LAYOUT;
+  try {
+    tmux(["kill-pane", "-t", surface]);
+  } catch (err) {
+    if (paneExists(surface)) throw err;
+    return; // already gone
+  }
+  // If it was the last pane, tmux closed the window too; rebalance is best-effort.
+  if (windowId) rebalanceWindow(windowId, layout);
 }
 
 // ── Exit polling ──
 
 export interface PollResult {
-  /** How the subagent exited */
-  reason: "done" | "sentinel" | "error";
-  /** Shell exit code (from sentinel). 0 for file-based exits. */
+  /** How the subagent exited. "pane-gone" = the pane vanished without any completion signal. */
+  reason: "done" | "sentinel" | "error" | "pane-gone";
+  /** Shell exit code (from done file / marker). 0 for file-based exits; 1 for pane-gone. */
   exitCode: number;
-  /** Error message if reason is "error" (auto-retry exhausted, provider overload, etc.) */
+  /** Error message if reason is "error" or "pane-gone". */
   errorMessage?: string;
 }
 
 /**
  * Interpret an `.exit` sidecar payload (written by the error path in
- * subagent-done.ts). Centralized so both the fast and slow paths in
- * pollForExit decode the payload the same way. Clean completions write no
- * sidecar and are detected via the terminal sentinel instead.
+ * subagent-done.ts). Clean completions write no sidecar and are detected via
+ * the done file / terminal marker instead.
  *
  * Note: ask_question does NOT write a `.exit` sidecar — it keeps the session
  * open and signals the parent via a separate `.ask` file (see deliverPendingQuestion).
@@ -269,12 +475,43 @@ function interpretExitSidecar(data: any): PollResult {
   return { reason: "done", exitCode: 0 };
 }
 
+export interface PollDeps {
+  readScreen: (surface: string, lines: number) => Promise<string>;
+  paneExists: (surface: string) => boolean;
+}
+
+function checkExitSidecar(sessionFile?: string): PollResult | null {
+  if (!sessionFile) return null;
+  try {
+    const exitFile = `${sessionFile}.exit`;
+    if (existsSync(exitFile)) {
+      const data = JSON.parse(readFileSync(exitFile, "utf-8"));
+      rmSync(exitFile, { force: true });
+      return interpretExitSidecar(data);
+    }
+  } catch {}
+  return null;
+}
+
+function checkDoneFile(doneFile?: string): PollResult | null {
+  if (!doneFile) return null;
+  try {
+    if (existsSync(doneFile)) {
+      const code = Number.parseInt(readFileSync(doneFile, "utf-8").trim(), 10);
+      rmSync(doneFile, { force: true });
+      return { reason: "sentinel", exitCode: Number.isFinite(code) ? code : 1 };
+    }
+  } catch {}
+  return null;
+}
+
 export const __pollForExitTest__ = { interpretExitSidecar };
 
 /**
- * Poll until the subagent exits. Checks for a `.exit` sidecar file first
- * (written by the error path), falling back to the terminal sentinel for
- * clean-completion and crash detection.
+ * Poll until the subagent exits. Checks, in order: `.exit` sidecar → done file
+ * → Claude sentinel → pane existence → screen marker fallback. A pane missing
+ * on two consecutive checks (with no completion file appearing) yields
+ * reason "pane-gone", so a killed pane can never cause an infinite loop.
  */
 export async function pollForExit(
   surface: string,
@@ -283,27 +520,25 @@ export async function pollForExit(
     interval: number;
     sessionFile?: string;
     sentinelFile?: string;
+    /** Per-launch done file written by the exit trailer. Removed once consumed. */
+    doneFile?: string;
+    /** Per-launch nonce for the screen marker fallback. Without it the screen is not scanned. */
+    doneNonce?: string;
     onTick?: (elapsed: number) => void;
   },
+  deps: PollDeps = { readScreen: readScreenAsync, paneExists },
 ): Promise<PollResult> {
   const start = Date.now();
+  const markerRe = options.doneNonce ? doneMarkerRegex(options.doneNonce) : null;
+  let missingChecks = 0;
 
   for (;;) {
     if (signal.aborted) {
       throw new Error("Aborted while waiting for subagent to finish");
     }
 
-    // Fast path: check for .exit sidecar file (written by the error path)
-    if (options.sessionFile) {
-      try {
-        const exitFile = `${options.sessionFile}.exit`;
-        if (existsSync(exitFile)) {
-          const data = JSON.parse(readFileSync(exitFile, "utf-8"));
-          rmSync(exitFile, { force: true });
-          return interpretExitSidecar(data);
-        }
-      } catch {}
-    }
+    const fileResult = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+    if (fileResult) return fileResult;
 
     // Check Claude sentinel file (written by plugin Stop hook)
     if (options.sentinelFile) {
@@ -314,25 +549,27 @@ export async function pollForExit(
       } catch {}
     }
 
-    // Slow path: read terminal screen for sentinel (crash detection)
-    try {
-      const screen = await readScreenAsync(surface, 5);
-      const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
-      if (match) {
-        return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
-      }
-    } catch {
-      // Surface may have been destroyed — check if .exit file appeared in the meantime
-      if (options.sessionFile) {
+    if (deps.paneExists(surface)) {
+      missingChecks = 0;
+      // Slow path: screen marker (covers a done file that could not be written).
+      if (markerRe) {
         try {
-          const exitFile = `${options.sessionFile}.exit`;
-          if (existsSync(exitFile)) {
-            const data = JSON.parse(readFileSync(exitFile, "utf-8"));
-            rmSync(exitFile, { force: true });
-            return interpretExitSidecar(data);
+          const screen = await deps.readScreen(surface, 5);
+          const match = screen.match(markerRe);
+          if (match) {
+            if (options.doneFile) rmSync(options.doneFile, { force: true });
+            return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
           }
         } catch {}
       }
+    } else if (++missingChecks >= 2) {
+      const late = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+      if (late) return late;
+      return {
+        reason: "pane-gone",
+        exitCode: 1,
+        errorMessage: `Subagent pane ${surface} disappeared before the subagent signalled completion (killed or closed).`,
+      };
     }
 
     const elapsed = Math.floor((Date.now() - start) / 1000);

@@ -1,5 +1,9 @@
 {
   "status": {
     "enabled": true
+  },
+  "panes": {
+    "maxParentPanes": 3,
+    "maxPanesPerWindow": 4
   }
 }
