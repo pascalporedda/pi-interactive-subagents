@@ -1,7 +1,7 @@
 ---
 name: test-ping
 description: Integration test agent — calls caller_ping instead of completing task
-model: opencode-go/glm-5.3-flash
+model: google-vertex/gemini-4-neon
 tools: read, bash
 spawning: false
 disable-model-invocation: true

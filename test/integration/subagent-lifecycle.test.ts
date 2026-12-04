@@ -1,18 +1,18 @@
 /**
  * Integration tests for the full subagent lifecycle.
  *
- * These tests spawn REAL pi sessions with REAL LLM calls (opencode glm-5.3-flash by default).
+ * These tests spawn REAL pi sessions with REAL LLM calls (Google Vertex Gemini 4 Neon by default).
  * Each test creates a tmux pane, runs pi with a task that uses the subagent
  * tool, and verifies the outcome via marker files and screen output.
  *
- * Costs: minimal per test run (glm-5.3-flash).
+ * Costs: real API usage billed by the configured provider.
  * Duration: ~30-90s per test.
  *
  * Run inside tmux:
  *   tmux new 'npm run test:integration'
  *
  * Configuration:
- *   PI_TEST_MODEL     — model for all pi sessions (default: opencode-go/glm-5.3-flash)
+ *   PI_TEST_MODEL     — model for all pi sessions (default: google-vertex/gemini-4-neon)
  *   PI_TEST_TIMEOUT   — per-test timeout in ms (default: 120000)
  */
 import { describe, it, before, after } from "node:test";

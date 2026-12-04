@@ -90,8 +90,8 @@ If the reply arrives while the sub-agent is still mid-turn, it is absorbed into 
 
 | Agent | Model | Tools | Role |
 | ----- | ----- | ----- | ---- |
-| **scout** | `opencode-go/glm-5.3-flash` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
-| **researcher** | `opencode-go/glm-5.3-flash` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
+| **scout** | `google-vertex/gemini-4-neon` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
+| **researcher** | `google-vertex/gemini-4-neon` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
 | **worker-sol** | `openai/gpt-6.1-sol` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on GPT-6.1 Sol (thinking: medium); may spawn `scout` and `researcher` |
 | **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); may spawn `scout` and `researcher` |
 
@@ -105,7 +105,7 @@ Place a `.md` file in `.pi/agents/` (project) or `~/.pi/agent/agents/` (global).
 ---
 name: my-agent
 description: Does something specific
-model: opencode-go/glm-5.3-flash
+model: google-vertex/gemini-4-neon
 thinking: medium
 tools: read, edit, write, safe_bash, web_search
 session-mode: lineage-only

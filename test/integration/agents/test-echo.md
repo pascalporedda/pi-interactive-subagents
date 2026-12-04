@@ -1,7 +1,7 @@
 ---
 name: test-echo
 description: Integration test agent — completes simple file-writing tasks
-model: opencode-go/glm-5.3-flash
+model: google-vertex/gemini-4-neon
 tools: read, bash, write, edit
 spawning: false
 auto-exit: true

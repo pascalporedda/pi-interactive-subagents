@@ -2,7 +2,7 @@
 name: researcher
 description: Web researcher — searches the web and synthesizes findings
 tools: web_search, web_fetch, safe_bash
-model: opencode-go/glm-5.3-flash
+model: google-vertex/gemini-4-neon
 thinking: medium
 system-prompt: append
 auto-exit: true

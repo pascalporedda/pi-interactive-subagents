@@ -1093,7 +1093,7 @@ describe("subagent discovery", () => {
         "lineage-mode-test-agent",
         [
           "name: lineage-mode-test-agent",
-          "model: opencode-go/test-lineage",
+          "model: google-vertex/test-lineage",
           "session-mode: lineage-only",
         ].join("\n"),
       );
@@ -1111,7 +1111,7 @@ describe("subagent discovery", () => {
         "interactive-true-test-agent",
         [
           "name: interactive-true-test-agent",
-          "model: opencode-go/test-interactive-true",
+          "model: google-vertex/test-interactive-true",
           "interactive: true",
         ].join("\n"),
       );
@@ -1120,7 +1120,7 @@ describe("subagent discovery", () => {
         "interactive-false-test-agent",
         [
           "name: interactive-false-test-agent",
-          "model: opencode-go/test-interactive-false",
+          "model: google-vertex/test-interactive-false",
           "interactive: false",
         ].join("\n"),
       );
@@ -1140,7 +1140,7 @@ describe("subagent discovery", () => {
         "interactive-unset-test-agent",
         [
           "name: interactive-unset-test-agent",
-          "model: opencode-go/test-interactive-unset",
+          "model: google-vertex/test-interactive-unset",
         ].join("\n"),
       );
 
@@ -1240,7 +1240,7 @@ describe("subagent discovery", () => {
         "invalid-mode-test-agent",
         [
           "name: invalid-mode-test-agent",
-          "model: opencode-go/test-invalid",
+          "model: google-vertex/test-invalid",
           "session-mode: sideways",
         ].join("\n"),
       );
@@ -1391,7 +1391,7 @@ describe("subagent discovery", () => {
         [
           "name: visible-discovery-test-agent",
           "description: Visible test agent",
-          "model: opencode-go/test-visible",
+          "model: google-vertex/test-visible",
         ].join("\n"),
       );
 
@@ -1417,7 +1417,7 @@ describe("subagent discovery", () => {
         [
           "name: hidden-discovery-test-agent",
           "description: Hidden test agent",
-          "model: opencode-go/test-hidden",
+          "model: google-vertex/test-hidden",
           "disable-model-invocation: true",
         ].join("\n"),
         "You are the hidden agent.",
@@ -1437,7 +1437,7 @@ describe("subagent discovery", () => {
 
       const loaded = testApi.loadAgentDefaults("hidden-discovery-test-agent");
       assert.ok(loaded, "expected hidden agent to remain directly loadable");
-      assert.equal(loaded.model, "opencode-go/test-hidden");
+      assert.equal(loaded.model, "google-vertex/test-hidden");
       assert.equal(loaded.body, "You are the hidden agent.");
       assert.equal(loaded.disableModelInvocation, true);
     });
@@ -1451,7 +1451,7 @@ describe("subagent discovery", () => {
         [
           "name: shadowed-discovery-test-agent",
           "description: Global visible agent",
-          "model: opencode-go/test-global",
+          "model: google-vertex/test-global",
         ].join("\n"),
         "You are the global visible agent.",
       );
@@ -1461,7 +1461,7 @@ describe("subagent discovery", () => {
         [
           "name: shadowed-discovery-test-agent",
           "description: Project hidden agent",
-          "model: opencode-go/test-project",
+          "model: google-vertex/test-project",
           "disable-model-invocation: true",
         ].join("\n"),
         "You are the project hidden agent.",
@@ -1481,7 +1481,7 @@ describe("subagent discovery", () => {
 
       const loaded = testApi.loadAgentDefaults("shadowed-discovery-test-agent");
       assert.ok(loaded, "expected project override to remain directly loadable");
-      assert.equal(loaded.model, "opencode-go/test-project");
+      assert.equal(loaded.model, "google-vertex/test-project");
       assert.equal(loaded.body, "You are the project hidden agent.");
       assert.equal(loaded.disableModelInvocation, true);
     });
