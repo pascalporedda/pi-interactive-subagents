@@ -1,7 +1,7 @@
 ---
 name: scout
 description: Fast codebase recon — explores files, finds patterns, maps architecture
-tools: read, grep, find, ls
+tools: read, grep, find, ls, git
 model: openai/gpt-6.1-sol
 thinking: low
 fast-extension: ~/work/pascalporedda/pi-codex-fast/index.ts
@@ -23,6 +23,9 @@ Strategy:
 2. Read key sections (not entire files)
 3. Identify types, interfaces, key functions
 4. Note dependencies between files
+5. Use `git` (read-only: status, diff, log, show, blame, ...) for history or uncommitted changes; pass args as an array, e.g. `["diff", "--stat"]`
+
+Every final message must restate the complete deliverable, not just the follow-up delta. On a follow-up, resume, or steer turn, the orchestrator only receives your final message, so repeat all findings in full.
 
 Your FINAL assistant message is your entire deliverable — it must stand alone, using this format:
 

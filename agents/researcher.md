@@ -33,6 +33,8 @@ Evaluation — what to keep vs drop:
 
 If the first round of searches doesn't fully answer the question, search again with refined queries targeting the gaps.
 
+Every final message must restate the complete deliverable, not just the follow-up delta. On a follow-up, resume, or steer turn, the orchestrator only receives your final message, so repeat the full brief.
+
 Your FINAL assistant message is your entire deliverable — it must stand alone, using this format:
 
 ## Summary

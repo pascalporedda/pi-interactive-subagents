@@ -56,6 +56,8 @@ import {
   runningChildrenCount,
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
+import gitReadonlyExtension, { formatGitOutput, validateGitArgs } from "../pi-extension/subagents/tools/git-readonly.ts";
+import { execFileSync } from "node:child_process";
 import {
   __pollForExitTest__,
   pollForExit,
@@ -1237,6 +1239,8 @@ describe("subagent discovery", () => {
     assert.equal(testApi.getToolExtensionPath("bash"), undefined);
     assert.ok(testApi.getToolExtensionPath("web_search")?.endsWith("web-search/index.ts"));
     assert.ok(testApi.getToolExtensionPath("safe_bash")?.endsWith("tools/safe-bash.ts"));
+    assert.ok(testApi.getToolExtensionPath("git")?.endsWith("tools/git-readonly.ts"));
+    assert.ok(testApi.loadAgentDefaults("scout")?.tools?.split(",").map((t) => t.trim()).includes("git"));
     // Spawning tools are registered by this extension itself.
     assert.ok(testApi.getToolExtensionPath("subagent")?.endsWith("index.ts"));
   });
@@ -2953,5 +2957,93 @@ describe("resolveRoot", () => {
     assert.equal(currentDepth({ PI_SUBAGENT_DEPTH: "x" }), 0);
     assert.equal(currentDepth({ PI_SUBAGENT_DEPTH: "2" }), 2);
     assert.equal(isRootOrchestrator({ PI_SUBAGENT_ROOT_PANE: "%0", PI_SUBAGENT_DEPTH: "1" }), false);
+  });
+});
+
+describe("read-only git tool", () => {
+  it("allows read-only invocations", () => {
+    for (const args of [
+      ["status", "--short"],
+      ["-C", "sub dir", "--no-pager", "diff", "--stat", "HEAD~1", "--", "--output=x"],
+      ["-P", "log", "--oneline", "-n", "5"],
+      ["diff", "--text", "--no-ext-diff", "--no-textconv"],
+      ["branch", "-a", "-vv"],
+      ["branch", "--list", "feat/*"],
+      ["branch", "--contains=HEAD"],
+      ["tag", "-n3", "-l", "v1.*"],
+      ["remote", "-v"],
+      ["remote", "get-url", "origin"],
+      ["config", "--get", "user.name"],
+      ["config", "get", "user.name"],
+      ["config", "--global", "-l"],
+      ["stash", "show", "-p"],
+      ["submodule", "status"],
+      ["worktree", "list"],
+    ]) {
+      assert.equal(validateGitArgs(args), null, args.join(" "));
+    }
+  });
+
+  it("blocks mutating subcommands, config overrides, and write/exec flags", () => {
+    for (const args of [
+      [],
+      ["commit", "-m", "x"],
+      ["push"],
+      ["checkout", "main"],
+      ["-c", "core.pager=sh", "log"],
+      ["--config-env=core.pager=X", "log"],
+      ["--exec-path=/tmp", "status"],
+      ["--git-dir=/tmp", "status"],
+      ["diff", "--output=/tmp/x"],
+      ["log", "-p", "--ext-diff"],
+      ["show", "--textconv"],
+      ["grep", "--open", "foo"],
+      ["grep", "-iO", "foo"],
+      ["branch", "new-branch"],
+      ["branch", "-D", "old"],
+      ["branch", "--list", "-m", "a", "b"],
+      ["tag", "v1"],
+      ["tag", "-d", "v1"],
+      ["remote", "add", "x", "url"],
+      ["config", "user.name", "x"],
+      ["config", "--unset", "user.name"],
+      ["config", "--get", "--unse", "user.name"],
+      ["config", "set", "user.name", "x"],
+      ["stash"],
+      ["stash", "pop"],
+      ["worktree", "add", "../x"],
+      ["submodule", "update"],
+    ]) {
+      assert.ok(validateGitArgs(args), `expected block: ${args.join(" ")}`);
+    }
+  });
+
+  it("truncates large output with a hint", () => {
+    const out = formatGitOutput(Array.from({ length: 3000 }, (_, i) => `line ${i}`).join("\n"), false);
+    assert.match(out, /\[Output truncated: showing 2000 of 3000 lines/);
+    assert.equal(formatGitOutput("small", false), "small");
+  });
+
+  it("runs git without a shell in the session cwd", async () => {
+    const dir = createTestDir();
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: dir });
+      writeFileSync(join(dir, "a b.txt"), "x\n");
+      let tool: any;
+      gitReadonlyExtension({ registerTool: (t: any) => { tool = t; } } as any);
+      assert.equal(tool.name, "git");
+      const result = await tool.execute("id", { args: ["status", "--porcelain"] }, undefined, undefined, { cwd: dir });
+      assert.match(result.content[0].text, /\?\? "?a b\.txt"?/);
+      await assert.rejects(
+        tool.execute("id", { args: ["commit", "-m", "$(touch pwned)"] }, undefined, undefined, { cwd: dir }),
+        /Blocked by read-only git tool/,
+      );
+      await assert.rejects(
+        tool.execute("id", { args: ["show", "does-not-exist"] }, undefined, undefined, { cwd: dir }),
+        /git exited with code 128/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
