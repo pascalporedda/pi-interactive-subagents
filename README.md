@@ -90,7 +90,7 @@ If the reply arrives while the sub-agent is still mid-turn, it is absorbed into 
 
 | Agent | Model | Tools | Role |
 | ----- | ----- | ----- | ---- |
-| **scout** | `google-vertex/gemini-4-neon` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
+| **scout** | `openai/gpt-6.1-sol` | `read`, `grep`, `find`, `ls` | Read-only codebase recon with low reasoning and OpenAI priority requested |
 | **researcher** | `google-vertex/gemini-4-neon` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
 | **worker-sol** | `openai/gpt-6.1-sol` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on GPT-6.1 Sol (thinking: medium); may spawn `scout` and `researcher` |
 | **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); may spawn `scout` and `researcher` |
@@ -123,6 +123,7 @@ You are a specialized agent that does X...
 | `description` | string | Shown in `subagents_list` |
 | `model` | string | Default model |
 | `thinking` | string | `minimal`, `low`, `medium`, or `high` |
+| `fast-extension` | string | Path to the installed `pi-codex-fast/index.ts`. Expands `~/`, explicitly loads the extension despite `--no-extensions`, and passes `--fast` on spawn and resume. Omit to leave fast mode unchanged. The extension supports official OpenAI routes only; priority is requested, not guaranteed. |
 | `tools` | string | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `video_extract`, `youtube_search`, `google_image_search`. Only the extensions backing the listed tools are loaded into the child |
 | `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
 | `skills` | string | Comma-separated skill names to auto-load |

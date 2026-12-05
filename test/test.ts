@@ -1202,6 +1202,14 @@ describe("subagent discovery", () => {
     }
   });
 
+  it("scout requests GPT-6.1 Sol with low reasoning and the fast extension", () => {
+    const scout = testApi.loadAgentDefaults("scout");
+    assert.ok(scout);
+    assert.equal(scout.model, "openai/gpt-6.1-sol");
+    assert.equal(scout.thinking, "low");
+    assert.equal(scout.fastExtension, "~/work/pascalporedda/pi-codex-fast/index.ts");
+  });
+
   it("worker-sol is granted the spawning toolset restricted to scout and researcher", () => {
     const worker = testApi.loadAgentDefaults("worker-sol");
     assert.ok(worker, "expected bundled worker-sol to be discoverable");
@@ -1335,6 +1343,41 @@ describe("subagent discovery", () => {
       assert.ok(
         parts[toolsIdx + 1].includes("read,write,safe_bash"),
         "expected the tool allowlist as the --tools value",
+      );
+    });
+  });
+
+  it("applySandboxToParts replays fast mode without relaxing the tool sandbox", () => {
+    withTempDir((d) => {
+      const extension = join(d, "fast extension.ts");
+      writeFileSync(extension, "");
+      const loadout = {
+        agent: "scout",
+        toolAllowlist: "read,grep,find,ls",
+        model: "openai/gpt-6.1-sol",
+        thinking: "low",
+        fastExtension: extension,
+        systemPromptMode: null,
+        identity: null,
+        spawnable: null,
+        autoExit: true,
+        cwd: null,
+        agentDir: null,
+      };
+      const sessionFile = join(d, "scout.jsonl");
+      writeSubagentLoadout(sessionFile, loadout);
+      const restored = readSubagentLoadout(sessionFile);
+      assert.ok(restored);
+      const parts: string[] = [];
+      testApi.applySandboxToParts(parts, restored, { artifactDir: d, name: "scout" });
+      assert.ok(parts.includes("--fast"));
+      assert.ok(parts.includes("--no-extensions"));
+      assert.ok(parts.includes("--tools"));
+      assert.ok(parts.includes(`'${extension}'`));
+      assert.ok(parts.join(" ").includes("openai/gpt-6.1-sol:low"));
+      assert.throws(
+        () => testApi.applySandboxToParts([], { ...loadout, fastExtension: join(d, "missing.ts") }, { artifactDir: d, name: "scout" }),
+        /Fast-mode extension not found/,
       );
     });
   });

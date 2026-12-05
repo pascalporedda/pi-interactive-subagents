@@ -2,8 +2,9 @@
 name: scout
 description: Fast codebase recon — explores files, finds patterns, maps architecture
 tools: read, grep, find, ls
-model: google-vertex/gemini-4-neon
+model: openai/gpt-6.1-sol
 thinking: low
+fast-extension: ~/work/pascalporedda/pi-codex-fast/index.ts
 system-prompt: append
 auto-exit: true
 ---

@@ -126,6 +126,7 @@ interface AgentDefaults {
   tools?: string;
   skills?: string;
   thinking?: string;
+  fastExtension?: string;
   /**
    * If set (non-empty), this agent is granted the full subagent spawning
    * toolset and may only spawn the listed agents. Presence of this field —
@@ -323,6 +324,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
           : undefined,
     skills: getFrontmatterValue(frontmatter, "skill") ?? getFrontmatterValue(frontmatter, "skills"),
     thinking: getFrontmatterValue(frontmatter, "thinking"),
+    fastExtension: getFrontmatterValue(frontmatter, "fast-extension"),
     subagentAgents: parseCommaList(getFrontmatterValue(frontmatter, "subagent_agents")),
     autoExit: parseOptionalBoolean(getFrontmatterValue(frontmatter, "auto-exit")),
     interactive: parseOptionalBoolean(getFrontmatterValue(frontmatter, "interactive")),
@@ -879,6 +881,13 @@ function applySandboxToParts(
     parts.push("--model", shellEscape(model));
   }
 
+  if (loadout.fastExtension) {
+    if (!existsSync(loadout.fastExtension)) {
+      throw new Error(`Fast-mode extension not found: ${loadout.fastExtension}. Update fast-extension in the agent definition.`);
+    }
+    parts.push("-e", shellEscape(loadout.fastExtension), "--fast");
+  }
+
   if (loadout.identity) {
     const flag = loadout.systemPromptMode === "replace" ? "--system-prompt" : "--append-system-prompt";
     const spTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
@@ -1408,6 +1417,7 @@ async function launchSubagent(
     toolAllowlist,
     model: effectiveModel ?? null,
     thinking: effectiveThinking ?? null,
+    fastExtension: agentDefs?.fastExtension?.replace(/^~\//, `${homedir()}/`),
     systemPromptMode: systemPromptMode ?? null,
     identity: identityInSystemPrompt ? identity : null,
     spawnable: agentDefs?.subagentAgents ?? null,
