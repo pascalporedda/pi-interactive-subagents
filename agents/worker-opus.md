@@ -1,9 +1,9 @@
 ---
 name: worker-opus
-description: General-purpose implementer on Claude Opus 5.5 via Amazon Bedrock — reads, writes, and edits code (thinking: medium).
+description: General-purpose implementer on GPT-6.2 Sol — reads, writes, and edits code (thinking: medium).
 tools: read, write, edit, bash, web_search, web_fetch
 subagent_agents: scout, researcher
-model: amazon-bedrock/global.anthropic.claude-opus-5-5
+model: openai/gpt-6.2-sol
 thinking: medium
 system-prompt: append
 auto-exit: true

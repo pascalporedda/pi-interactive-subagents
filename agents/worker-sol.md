@@ -1,9 +1,9 @@
 ---
 name: worker-sol
-description: General-purpose implementer on GPT-6.1 Sol — reads, writes, and edits code. Default choice for most coding tasks (thinking: medium).
+description: General-purpose implementer on GPT-6.2 Sol — reads, writes, and edits code. Default choice for most coding tasks (thinking: medium).
 tools: read, write, edit, bash, web_search, web_fetch
 subagent_agents: scout, researcher
-model: openai/gpt-6.1-sol
+model: openai/gpt-6.2-sol
 thinking: medium
 system-prompt: append
 auto-exit: true
