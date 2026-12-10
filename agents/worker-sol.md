@@ -3,6 +3,7 @@ name: worker-sol
 description: Implementer on GPT-6.2 Sol (thinking: medium). Brief it with: mode (investigate or implement), worktree, files it owns, existing code to reuse, what must not change, the exact check command, and what to return.
 tools: read, write, edit, bash, web_fetch
 subagent_agents: scout, researcher
+skills: deduplicate-domain-rules, type-boundary-cleanup
 model: openai/gpt-6.2-sol
 thinking: medium
 system-prompt: append

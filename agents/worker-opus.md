@@ -3,6 +3,7 @@ name: worker-opus
 description: General-purpose implementer on Claude Opus 5.5 via Amazon Bedrock — reads, writes, and edits code (thinking: medium).
 tools: read, write, edit, bash, web_fetch
 subagent_agents: scout, researcher
+skills: deduplicate-domain-rules, type-boundary-cleanup
 model: amazon-bedrock/global.anthropic.claude-opus-5-5
 thinking: medium
 system-prompt: append

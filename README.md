@@ -92,10 +92,27 @@ If the reply arrives while the sub-agent is still mid-turn, it is absorbed into 
 | ----- | ----- | ----- | ---- |
 | **scout** | `openai/gpt-6.2-sol` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Read-only codebase recon with low reasoning and OpenAI priority requested |
 | **researcher** | `openai/gpt-6.2-sol` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **worker-sol** | `openai/gpt-6.2-sol` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on GPT-6.2 Sol (thinking: medium) with strict scope and no-overengineering rules; may spawn `scout` and `researcher` |
-| **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); may spawn `scout` and `researcher` |
+| **worker-sol** | `openai/gpt-6.2-sol` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on GPT-6.2 Sol (thinking: medium) with strict scope and no-overengineering rules; loads `deduplicate-domain-rules` and `type-boundary-cleanup`; may spawn `scout` and `researcher` |
+| **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); loads `deduplicate-domain-rules` and `type-boundary-cleanup`; may spawn `scout` and `researcher` |
+| **reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Standards and architecture review of a diff against repo docs (`AGENTS.md`, `CODING_STANDARDS.md`, `CODE_REVIEW.md`, `CONTRIBUTING.md`), repo skills, and the bundled `type-boundary-cleanup`, `deduplicate-domain-rules`, `complexity-review` skills; proposes lint rules that prevent repeats |
+| **bug-reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git`, `safe_bash` | Finds bugs, regressions, and security issues (`owasp-security` skill) in a diff (thinking: high); may run existing checks |
+| **adversarial-reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Gets only the findings, no task context, and tries to disprove each against the code (thinking: high) |
 
-All four are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
+All are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
+
+## /code-review
+
+`/code-review [base-ref] [focus]` is a bundled prompt template. The main session fetches the base (PR base, else `origin/HEAD`) and reviews the branch diff plus uncommitted and untracked changes:
+
+```text
+reviewer (standards, architecture) ──┐
+                                      ├── findings only ──> adversarial-reviewer ──> confirmed / uncertain / rejected report
+bug-reviewer (bugs, security) ───────┘                                                + lint rule proposals
+```
+
+Reply `go` (or `fix 1, 3`) and `worker-opus` fixes the confirmed findings and adds any lint proposals you selected; the three reviewers then re-check only the fix diff. This repeats for up to 3 rounds or until nothing is confirmed. It never commits.
+
+Skills bundled in `.agents/skills/` are copies of the personal skill library; re-copy them after editing the library. They are passed to the child with `--skill` when an agent's `skills` field names them, so they load in any repo.
 
 ## Custom agents
 
@@ -126,7 +143,7 @@ You are a specialized agent that does X...
 | `fast-extension` | string | Path to the installed `pi-codex-fast/index.ts`. Expands `~/`, explicitly loads the extension despite `--no-extensions`, and passes `--fast` on spawn and resume. Omit to leave fast mode unchanged. The extension supports official OpenAI routes only; priority is requested, not guaranteed. |
 | `tools` | string | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `git` (read-only git, no shell), `video_extract`, `youtube_search`, `google_image_search`. Only the extensions backing the listed tools are loaded into the child |
 | `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
-| `skills` | string | Comma-separated skill names to auto-load |
+| `skills` | string | Comma-separated skill names to auto-load. Names matching a skill bundled in this package's `.agents/skills/` are also passed as `--skill`, so they load outside this repo |
 | `session-mode` | string | `standalone` (default), `lineage-only`, or `fork` — see below |
 | `system-prompt` | string | `append` or `replace`: pass the body as the child's `--append-system-prompt` / `--system-prompt`. Omit and the body is prepended to the task prompt instead |
 | `auto-exit` | boolean | Auto-shutdown when the agent finishes (see below) |

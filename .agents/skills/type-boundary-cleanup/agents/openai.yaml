@@ -1,0 +1,4 @@
+interface:
+  display_name: "Type Boundary Cleanup"
+  short_description: "Simplify checks and make type contracts honest"
+  default_prompt: "Use $type-boundary-cleanup to simplify redundant checks, unsafe assertions, and misleading type contracts while preserving behavior."
