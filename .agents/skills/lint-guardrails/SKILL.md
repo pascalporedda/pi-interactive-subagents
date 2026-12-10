@@ -1,6 +1,6 @@
 ---
 name: lint-guardrails
-description: Turn a consolidated helper, type, or design token, or a repeated agent mistake, into a deterministic lint rule whose message names the replacement. Covers oxlint, Biome, ESLint, stylelint, Clippy, SwiftLint, Ruff, and clone detection. Use after deduplicating code or fixing a boundary pattern, when reviews keep finding the same mistake, or when asked to add rules that stop duplication or unsafe patterns.
+description: Turn a consolidated helper, type, or design token, or a repeated agent mistake, into a deterministic lint rule whose message names the replacement. Covers oxlint, Biome, ESLint, stylelint, Tailwind class names, Clippy, SwiftLint, Ruff, and clone detection. Use after deduplicating code or fixing a boundary pattern, when reviews keep finding the same mistake, or when asked to add rules that stop duplication or unsafe patterns.
 ---
 
 # Lint guardrails
@@ -45,7 +45,8 @@ Setup a lint rule that stops the next copy every time.
 
 - oxlint and Biome: [references/oxlint.md](references/oxlint.md).
 - ESLint, typescript-eslint, and ESLint plugins: [references/eslint.md](references/eslint.md).
-- stylelint: [references/stylelint.md](references/stylelint.md).
+- stylelint, including Tailwind CSS files: [references/stylelint.md](references/stylelint.md).
+- Tailwind class names in templates: [references/tailwind.md](references/tailwind.md).
 - Clippy, SwiftLint, Ruff, and clone detection: [references/other-linters.md](references/other-linters.md).
 
-The references were checked against official docs in December 2026. The snippets for oxlint 1.97 (with oxlint-tsgolint 7 on TypeScript 7), stylelint 18.2, and ESLint 10.16 with typescript-eslint 8.75 were run on banned and allowed examples. The Biome, ESLint plugin, Clippy, SwiftLint, Ruff, and jscpd snippets are checked against docs only. When an option fails, recheck the linked docs before changing approach.
+The references were checked against official docs in December 2026. The snippets for oxlint 1.97 (with oxlint-tsgolint 7 on TypeScript 7), stylelint 18.2, ESLint 10.16 with typescript-eslint 8.75, and eslint-plugin-better-tailwindcss 4.12 were run on banned and allowed examples. The Biome, other ESLint plugin, Clippy, SwiftLint, Ruff, and jscpd snippets are checked against docs only. When an option fails, recheck the linked docs before changing approach.

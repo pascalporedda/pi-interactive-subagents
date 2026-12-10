@@ -58,6 +58,37 @@ https://stylelint.io/migration-guide/to-18/
 
 The plugin `stylelint-declaration-strict-value` (1.13.0, November 2026, supports stylelint 18) requires variables or functions per property: `"scale-unlimited/declaration-strict-value": ["/color$/", { "ignoreFunctions": false }]`. It is a new dependency, so prefer the built-in rules first. https://github.com/AndyOGo/stylelint-declaration-strict-value
 
+## Tailwind CSS files
+
+With Tailwind v4, the CSS entry file holds the tokens in `@theme`. These native options let it pass `stylelint-config-standard` 41 and require tokens in the custom CSS around it:
+
+```js
+// stylelint.config.js
+export default {
+  extends: ["stylelint-config-standard"],
+  rules: {
+    "at-rule-no-unknown": [true, {
+      ignoreAtRules: ["theme", "utility", "variant", "custom-variant", "source", "plugin", "config", "reference"],
+    }],
+    "at-rule-disallowed-list": [["apply"], { message: "Put utilities in the markup or extract a component instead of @apply." }],
+    "import-notation": "string",
+    "custom-property-pattern": "^(?:[a-z][a-z0-9]*(?:-{1,2}[a-z0-9]+)*(?:-\\*)?|\\*)$",
+    "value-type-custom-property-required-list": [
+      ["color", "length"],
+      { ignoreValues: ["0", "transparent", "currentcolor"], message: "Use a token from the @theme block in src/styles.css." },
+    ],
+  },
+};
+```
+
+- `value-type-custom-property-required-list` skips custom property declarations, so the `@theme` block itself needs no override.
+- `custom-property-pattern` allows the `--color-*: initial` reset.
+- Banning `@apply` closes a gap: the class linter does not check its arguments. In a repo that keeps `@apply`, drop the ban and add `"at-rule-prelude-no-invalid": [true, { ignoreAtRules: ["apply"] }]`.
+- Tailwind v3 CSS also needs `tailwind` and `screen` in `ignoreAtRules`.
+- Legacy `theme(colors.brand)` calls need `"function-no-unknown": [true, { ignoreFunctions: ["theme"] }]` and still trip `value-no-invalid`; replace them with `var(--color-brand)`. This point is from the docs only; the config above was run.
+
+Class names in templates are a separate check: [tailwind.md](tailwind.md).
+
 ## Rollout
 
 Raw-value rules usually find many existing violations. Run them first, report the count, and start with `"severity": "warning"` when the count is not small.
