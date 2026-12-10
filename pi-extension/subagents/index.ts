@@ -125,6 +125,7 @@ interface AgentDefaults {
   model?: string;
   tools?: string;
   skills?: string;
+  availableSkills?: string;
   thinking?: string;
   fastExtension?: string;
   /**
@@ -281,8 +282,8 @@ function getBundledAgentsDir(): string {
   return join(SUBAGENTS_DIR, "../../agents");
 }
 
-function getBundledSkillPaths(skills: string | undefined): string[] | undefined {
-  const paths = (parseCommaList(skills) ?? [])
+function getBundledSkillPaths(skills: string[]): string[] | undefined {
+  const paths = skills
     .map((name) => join(SUBAGENTS_DIR, "../../.agents/skills", name))
     .filter((path) => existsSync(path));
   return paths.length > 0 ? paths : undefined;
@@ -331,6 +332,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
           ? "append"
           : undefined,
     skills: getFrontmatterValue(frontmatter, "skill") ?? getFrontmatterValue(frontmatter, "skills"),
+    availableSkills: getFrontmatterValue(frontmatter, "available-skills"),
     thinking: getFrontmatterValue(frontmatter, "thinking"),
     fastExtension: getFrontmatterValue(frontmatter, "fast-extension"),
     subagentAgents: parseCommaList(getFrontmatterValue(frontmatter, "subagent_agents")),
@@ -1426,7 +1428,10 @@ async function launchSubagent(
     model: effectiveModel ?? null,
     thinking: effectiveThinking ?? null,
     fastExtension: agentDefs?.fastExtension?.replace(/^~\//, `${homedir()}/`),
-    skillPaths: getBundledSkillPaths(effectiveSkills),
+    skillPaths: getBundledSkillPaths([
+      ...(parseCommaList(effectiveSkills) ?? []),
+      ...(parseCommaList(agentDefs?.availableSkills) ?? []),
+    ]),
     systemPromptMode: systemPromptMode ?? null,
     identity: identityInSystemPrompt ? identity : null,
     spawnable: agentDefs?.subagentAgents ?? null,
