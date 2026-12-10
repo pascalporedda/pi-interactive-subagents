@@ -90,10 +90,10 @@ If the reply arrives while the sub-agent is still mid-turn, it is absorbed into 
 
 | Agent | Model | Tools | Role |
 | ----- | ----- | ----- | ---- |
-| **scout** | `openai/gpt-6.1-sol` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Read-only codebase recon with low reasoning and OpenAI priority requested |
-| **researcher** | `google-vertex/gemini-4-neon` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **worker-sol** | `openai/gpt-6.1-sol` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on GPT-6.1 Sol (thinking: medium); may spawn `scout` and `researcher` |
-| **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); may spawn `scout` and `researcher` |
+| **scout** | `openai/gpt-6.2-sol` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Read-only codebase recon with low reasoning and OpenAI priority requested |
+| **researcher** | `openai/gpt-6.2-sol` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
+| **worker-sol** | `openai/gpt-6.2-sol` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on GPT-6.2 Sol (thinking: medium) with strict scope and no-overengineering rules; may spawn `scout` and `researcher` |
+| **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); may spawn `scout` and `researcher` |
 
 All four are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
 
