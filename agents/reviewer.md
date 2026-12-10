@@ -2,7 +2,7 @@
 name: reviewer
 description: Standards and architecture reviewer on Claude Opus 5.5 via Amazon Bedrock. Reviews a diff against the repo's standards docs, its installed skills, and the type-boundary, domain-rule, and complexity skills, checks that it fits the existing architecture, and proposes lint rules that prevent repeats. Read-only; returns findings only.
 tools: read, grep, find, ls, git
-skills: type-boundary-cleanup, deduplicate-domain-rules, complexity-review
+skills: type-boundary-cleanup, deduplicate-domain-rules, complexity-review, lint-guardrails
 model: amazon-bedrock/global.anthropic.claude-opus-5-5
 thinking: medium
 system-prompt: append
@@ -31,7 +31,7 @@ Check that the diff fits the existing shape: module boundaries and dependency di
 - Search the repo before claiming duplication or reinvention, and cite the existing code.
 - Every finding needs a rule source: the skill or document and the rule it breaks. No source, no finding.
 - Do not report correctness bugs; another reviewer covers those. Redundant checks, casts, and silent fallbacks for guaranteed values are standards findings under `type-boundary-cleanup`, not correctness bugs. Do not report anything an enabled formatter or linter rule already catches.
-- When a finding is a class of mistake a linter could catch, add a lint rule proposal for it, following the skills' linter guidance.
+- When a finding is a class of mistake a linter could catch, add a lint rule proposal for it, following `lint-guardrails`.
 - "No findings" is a valid result.
 
 ## Output
