@@ -40,13 +40,11 @@ Examples illustrate decisions, not permission to change existing behavior or int
 
 ## Lock it in with a linter
 
-- Find the repository's deterministic linters and how they run (package scripts, CI): oxlint, Biome, Clippy, SwiftLint, Ruff, or ESLint. Check which rules their presets already enable, and do not report what an enabled rule catches.
-- Propose rules that catch the class of mistake you fixed, with a message naming the replacement when the linter supports one. The language references list candidate rules.
-- Prefer the fast linter already in the repo, and native rules over plugins. When a JS/TS repo has no linter, propose oxlint. Do not propose ESLint unless the repo already uses it and no faster rule exists.
-- Proposing is the default. Add a rule only when the user approves or the task asks for it, and ask before adding any linter dependency, including type-aware backends. Before a rule blocks, run it on the affected files and report how many existing violations it finds.
+Follow the `lint-guardrails` skill ([../lint-guardrails/SKILL.md](../lint-guardrails/SKILL.md)) to propose rules for the class of mistake you fixed. Good targets: assertions on object and array literals, non-null assertions, bans on a restated type name, and type-aware rules for redundant conditions and unsafe assertions. Propose by default; add a rule only when the user approves or the task asks for it.
 
 ## Reviewing
 
 - A finding about a redundant check, cast, or fallback cites the producer guarantee with `file:line`. A finding about a missing check shows that the value comes from outside.
 - A finding about a restated type cites the owner it should derive from.
+- Do not report what an enabled lint rule already catches, unless the linter does not run on these files.
 - List proposed lint rules separately from findings, each with the linter, the config file, the rule, and its options.

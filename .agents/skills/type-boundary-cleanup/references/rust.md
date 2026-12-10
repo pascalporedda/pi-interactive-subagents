@@ -115,19 +115,3 @@ Verify affected behavior and run the project's formatting, checks, and tests. Pr
 ## Restated types and silent fallbacks
 
 Do not mirror a struct or enum in another module or crate. Reuse it, or convert at the seam with `From` or `TryFrom` when the contracts really differ. Treat `unwrap_or(default)` on a value the producer guarantees like any other invented value: return an error or keep the original failure behavior.
-
-## Enforce with Clippy
-
-Candidate lints for `[lints.clippy]` in `Cargo.toml`. Run them first and report the count of existing violations:
-
-```toml
-[lints.clippy]
-as_conversions = "warn"
-cast_possible_truncation = "warn"
-unwrap_used = "warn"
-disallowed_types = "deny"
-```
-
-Pair `disallowed_types` with `clippy.toml` to ban a restated type: `disallowed-types = [{ path = "crate::api::UserDto", reason = "Use crate::domain::User.", replacement = "crate::domain::User" }]`.
-
-Docs: https://doc.rust-lang.org/clippy/lint_configuration.html

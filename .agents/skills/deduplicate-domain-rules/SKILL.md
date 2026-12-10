@@ -9,7 +9,7 @@ A domain rule is a decision the code makes about data: how it is parsed, normali
 
 ## Language references
 
-Read the reference matching the files you work on. They hold examples and linter rules.
+Read the reference matching the files you work on. They hold examples.
 
 - `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.vue`, `.svelte`: [TypeScript](references/typescript.md).
 - `.rs`: [Rust](references/rust.md).
@@ -52,17 +52,11 @@ Two pieces of code are one rule only if they accept the same inputs, produce the
 
 ## 5. Lock it in with a linter
 
-- Find the repository's deterministic linters and how they run (package scripts, CI): `.oxlintrc.json`, `oxlint.config.ts`, `biome.json`, `.stylelintrc*`, `stylelint.config.*`, `clippy.toml`, `[lints.clippy]` in `Cargo.toml`, `.swiftlint.yml`, `[tool.ruff]`, `eslint.config.*`. Check which rules their presets already enable.
-- Do not report what an enabled rule already catches. Report it only if the linter does not run on these files.
-- Propose a rule that bans the old path and names the replacement in its message: "Use `isRecord` from `src/lib/guards.ts`", never just "disallowed".
-- Prefer the fast linter already in the repo. When there is none, propose oxlint for JS/TS and stylelint for CSS. Do not propose ESLint unless the repo already uses it and no faster rule exists.
-- Prefer native rules (restricted imports, globals, properties, types) over plugin rules. Use a plugin rule only for a syntax pattern no native rule covers.
-- Swift: SwiftLint `custom_rules` with `regex` and `message`. Python: Ruff `TID251` with `flake8-tidy-imports.banned-api` and `msg`.
-- Name bans catch known APIs, not copied logic. Propose a clone detector such as jscpd only when copy-paste keeps recurring.
-- Proposing is the default. Add a rule only when the user approves or the task asks for it, and ask before adding any linter dependency. Before a rule blocks, run it on one banned and one allowed example, including the owner's own file.
+Follow the `lint-guardrails` skill ([../lint-guardrails/SKILL.md](../lint-guardrails/SKILL.md)) to propose a rule whose message names the owner, such as "Use `isRecord` from `src/lib/guards.ts`." Good targets: imports of the old module or package, calls to the replaced helper, hand-written copies of a shared helper's shape, and raw values that copy a design token. Propose by default; add a rule only when the user approves or the task asks for it.
 
 ## Reviewing
 
 - Review only duplication the diff adds or extends. Older duplication elsewhere is out of scope unless the diff copies it.
 - Cite the new copy and the owner with `file:line`, and state which section 2 checks match. Similar code that behaves differently is not a finding.
+- Do not report what an enabled lint rule already catches, unless the linter does not run on these files.
 - List proposed lint rules separately from findings, each with the linter, the config file, the rule, and its message.

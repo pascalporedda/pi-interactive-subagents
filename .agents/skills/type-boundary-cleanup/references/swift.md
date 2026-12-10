@@ -91,21 +91,3 @@ Verify affected nil, empty, malformed, numeric-limit, and error cases with real 
 ## Restated types and silent fallbacks
 
 Do not mirror a `Codable` model or enum in another module. Reuse it, or map at the seam when the external and internal contracts really differ. A `?? default` on a value the producer guarantees hides a broken invariant: throw, or keep the original trap.
-
-## Enforce with SwiftLint
-
-`force_cast` and `force_try` are on by default; `force_unwrapping` is opt-in. Ban a restated type or an old helper with a custom rule in `.swiftlint.yml`:
-
-```yaml
-opt_in_rules:
-  - force_unwrapping
-custom_rules:
-  no_invite_user_dto:
-    regex: '\bInviteUserDTO\b'
-    message: 'Use User from Models/User.swift.'
-    severity: error
-```
-
-Custom rules match text, not symbols, so check them against the owner's own file.
-
-Docs: https://realm.github.io/SwiftLint/custom_rules.html

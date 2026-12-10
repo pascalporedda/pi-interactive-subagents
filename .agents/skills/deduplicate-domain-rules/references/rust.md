@@ -50,26 +50,3 @@ Keep the existing rejection status and body when consolidating.
 ## Mode flags
 
 Replace `fn normalize(input: &str, strict: bool)` with a policy-free `normalize` and separate validating constructors, such as `TryFrom<&str>`, for the paths that need validation.
-
-## Enforce with Clippy
-
-Ban the old path in `clippy.toml` and set the lints to `deny` under `[lints.clippy]` in `Cargo.toml`:
-
-```toml
-disallowed-methods = [
-  { path = "uuid::Uuid::parse_str", reason = "Take the UserId extractor from crate::auth.", replacement = "crate::auth::UserId" },
-]
-disallowed-types = [
-  { path = "crate::legacy::Perm", reason = "Use crate::auth::Permission.", replacement = "crate::auth::Permission" },
-]
-```
-
-```toml
-[lints.clippy]
-disallowed_methods = "deny"
-disallowed_types = "deny"
-```
-
-Allow the owner itself with `#[allow(clippy::disallowed_methods)]` on the one function that must call the banned path.
-
-Docs: https://doc.rust-lang.org/clippy/lint_configuration.html#disallowed-methods
