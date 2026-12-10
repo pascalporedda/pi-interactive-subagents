@@ -99,7 +99,7 @@ Syntax patterns, such as a hand-written sleep, need oxlint's ESLint-compatible J
 
 ```json
 {
-  "jsPlugins": ["oxlint-plugin-eslint"],
+  "jsPlugins": [{ "name": "eslint-js", "specifier": "oxlint-plugin-eslint" }],
   "rules": {
     "eslint-js/no-restricted-syntax": ["error", {
       "selector": "NewExpression[callee.name='Promise'] CallExpression[callee.name='setTimeout']",
