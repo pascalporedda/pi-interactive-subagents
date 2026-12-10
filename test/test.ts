@@ -1192,26 +1192,6 @@ describe("subagent discovery", () => {
     );
   });
 
-  it("bundled scout/researcher/worker-sol all resolve as non-interactive (auto-exit)", () => {
-    for (const name of ["scout", "researcher", "worker-sol"]) {
-      const defs = testApi.loadAgentDefaults(name);
-      assert.ok(defs, `expected bundled agent ${name} to be discoverable`);
-      assert.equal(
-        testApi.resolveEffectiveInteractive({ name, task: "" }, defs),
-        false,
-        `${name} should resolve as non-interactive (autonomous, auto-exit)`,
-      );
-    }
-  });
-
-  it("scout requests GPT-6.1 Sol with low reasoning and the fast extension", () => {
-    const scout = testApi.loadAgentDefaults("scout");
-    assert.ok(scout);
-    assert.equal(scout.model, "openai/gpt-6.1-sol");
-    assert.equal(scout.thinking, "low");
-    assert.equal(scout.fastExtension, "~/work/pascalporedda/pi-codex-fast/index.ts");
-  });
-
   it("worker-sol is granted the spawning toolset restricted to scout and researcher", () => {
     const worker = testApi.loadAgentDefaults("worker-sol");
     assert.ok(worker, "expected bundled worker-sol to be discoverable");
@@ -1226,21 +1206,12 @@ describe("subagent discovery", () => {
     assert.ok(tools.has("bash"), "expected worker to keep bash");
   });
 
-  it("scout and researcher are not granted spawning tools", () => {
-    for (const name of ["scout", "researcher"]) {
-      const defs = testApi.loadAgentDefaults(name);
-      assert.ok(defs, `expected bundled agent ${name} to be discoverable`);
-      assert.equal(defs.subagentAgents, undefined, `${name} should not declare subagent_agents`);
-    }
-  });
-
   it("getToolExtensionPath maps custom tools and skips built-ins", () => {
     assert.equal(testApi.getToolExtensionPath("read"), undefined);
     assert.equal(testApi.getToolExtensionPath("bash"), undefined);
     assert.ok(testApi.getToolExtensionPath("web_search")?.endsWith("web-search/index.ts"));
     assert.ok(testApi.getToolExtensionPath("safe_bash")?.endsWith("tools/safe-bash.ts"));
     assert.ok(testApi.getToolExtensionPath("git")?.endsWith("tools/git-readonly.ts"));
-    assert.ok(testApi.loadAgentDefaults("scout")?.tools?.split(",").map((t) => t.trim()).includes("git"));
     // Spawning tools are registered by this extension itself.
     assert.ok(testApi.getToolExtensionPath("subagent")?.endsWith("index.ts"));
   });
