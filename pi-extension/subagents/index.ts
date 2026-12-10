@@ -281,6 +281,13 @@ function getBundledAgentsDir(): string {
   return join(SUBAGENTS_DIR, "../../agents");
 }
 
+function getBundledSkillPaths(skills: string | undefined): string[] | undefined {
+  const paths = (parseCommaList(skills) ?? [])
+    .map((name) => join(SUBAGENTS_DIR, "../../.agents/skills", name))
+    .filter((path) => existsSync(path));
+  return paths.length > 0 ? paths : undefined;
+}
+
 function getFrontmatterValue(frontmatter: string, key: string): string | undefined {
   const match = frontmatter.match(new RegExp(`^${key}:\\s*(.+)$`, "m"));
   return match ? match[1].trim() : undefined;
@@ -889,6 +896,10 @@ function applySandboxToParts(
     parts.push("-e", shellEscape(loadout.fastExtension), "--fast");
   }
 
+  for (const skillPath of loadout.skillPaths ?? []) {
+    parts.push("--skill", shellEscape(skillPath));
+  }
+
   if (loadout.identity) {
     const flag = loadout.systemPromptMode === "replace" ? "--system-prompt" : "--append-system-prompt";
     const spTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
@@ -935,11 +946,7 @@ function buildPiPromptArgs(params: {
   taskDelivery: "direct" | "artifact";
   taskArg: string;
 }): string[] {
-  const skillPrompts = (params.effectiveSkills ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((skill) => `/skill:${skill}`);
+  const skillPrompts = (parseCommaList(params.effectiveSkills) ?? []).map((skill) => `/skill:${skill}`);
 
   const needsSeparator = params.taskDelivery === "artifact" && skillPrompts.length > 0;
 
@@ -1419,6 +1426,7 @@ async function launchSubagent(
     model: effectiveModel ?? null,
     thinking: effectiveThinking ?? null,
     fastExtension: agentDefs?.fastExtension?.replace(/^~\//, `${homedir()}/`),
+    skillPaths: getBundledSkillPaths(effectiveSkills),
     systemPromptMode: systemPromptMode ?? null,
     identity: identityInSystemPrompt ? identity : null,
     spawnable: agentDefs?.subagentAgents ?? null,

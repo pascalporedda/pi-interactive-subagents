@@ -104,6 +104,8 @@ export interface SubagentLoadout {
   thinking: string | null;
   /** Explicit fast-mode extension path; replayed with --fast on resume. */
   fastExtension?: string;
+  /** Skill directories bundled with this package, passed as --skill so they load in any cwd. */
+  skillPaths?: string[];
   /** How the identity text was applied: append/replace, or null. */
   systemPromptMode: "append" | "replace" | null;
   /** The system-prompt/identity text, only when it lived in the system prompt. */
