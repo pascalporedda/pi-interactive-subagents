@@ -255,6 +255,14 @@ function getToolExtensionPath(tool: string): string | undefined {
     video_extract: join(extBase, "video-extract", "index.ts"),
     youtube_search: join(extBase, "youtube-search", "index.ts"),
     google_image_search: join(extBase, "google-image-search", "index.ts"),
+    browser_goto: join(extBase, "browser", "index.ts"),
+    browser_eval: join(extBase, "browser", "index.ts"),
+    browser_console: join(extBase, "browser", "index.ts"),
+    browser_network: join(extBase, "browser", "index.ts"),
+    browser_fill: join(extBase, "browser", "index.ts"),
+    browser_click: join(extBase, "browser", "index.ts"),
+    browser_screenshot: join(extBase, "browser", "index.ts"),
+    browser_close: join(extBase, "browser", "index.ts"),
     safe_bash: join(SUBAGENTS_DIR, "tools", "safe-bash.ts"),
     git: join(SUBAGENTS_DIR, "tools", "git-readonly.ts"),
   };
@@ -870,6 +878,10 @@ function buildSubagentToolAllowlist(
   return [...allow].join(",");
 }
 
+function allowsBrowserTools(toolAllowlist: string | null): boolean {
+  return toolAllowlist?.split(",").some((tool) => tool.startsWith("browser_")) ?? false;
+}
+
 /**
  * Apply a loadout snapshot's sandbox to a pi command's `parts` array: model,
  * identity (system prompt), and the default-deny tool/extension restriction
@@ -1474,6 +1486,9 @@ async function launchSubagent(
   // so only the truly unrecoverable patterns (recursive rm, disk wipes) are
   // hard-blocked — not sudo, pipes, git, or other routine operations.
   envParts.push(`PI_BASH_GUARD_MODE=loose`);
+  if (allowsBrowserTools(toolAllowlist)) {
+    envParts.push(`PI_BROWSER_ENABLED=1`);
+  }
   const envPrefix = envParts.join(" ") + " ";
 
   // Pass task and skill prompts to the sub-agent.
@@ -2314,6 +2329,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
         if (loadout.agent) {
           resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
+        }
+        if (allowsBrowserTools(loadout.toolAllowlist)) {
+          resumeEnvParts.push(`PI_BROWSER_ENABLED=1`);
         }
         resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
         resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
