@@ -50,16 +50,15 @@ Run the repo's linters on every change. A new linter or plugin is a dependency: 
 
 1. Lint and build, then fix every error.
 2. Start the dev server in the background with its output in a log file, and stop it when done.
-3. Screenshot each changed screen at phone and desktop width, then read every image:
+3. Screenshot each changed screen at phone and desktop width, then read every image. With the browser tools, `browser_goto` the page and call `browser_screenshot` with `fullPage: true` and `viewport: { width: 390, height: 844 }`, then `{ width: 1280, height: 800 }`. Without them, use the Playwright CLI:
 
    ```sh
    playwright screenshot --viewport-size=390,844 --full-page http://localhost:5173/page /tmp/page-390.png
-   playwright screenshot --viewport-size=1280,800 --full-page http://localhost:5173/page /tmp/page-1280.png
    ```
 
    Check for one focal point per screen, clear hierarchy, consistent spacing rhythm, nothing clipped or scrolling sideways, and the declared dials. Use `npx playwright` when the CLI is not on `PATH`.
 4. Check every new text and background pair with `python3 <antislop-human folder>/contrast-check.py <fg> <bg>`.
-5. Drive the page with a short Playwright script kept outside the repo: press Tab through the controls to check focus order and the focus ring, click every control and state, and fail on console errors. Use the repo's `playwright` package when it has one; otherwise run the script with the Python named on the first line of `$(command -v playwright)`.
+5. Click every control and state with `browser_click` and `browser_fill`, screenshot the states that change the layout, and read `browser_console` for errors. For keyboard order and the focus ring, press Tab in a short Playwright script kept outside the repo. Use the repo's `playwright` package when it has one; otherwise run the script with the Python named on the first line of `$(command -v playwright)`.
 6. Fix what you find and look again.
 
 ## Report
