@@ -14,7 +14,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   decidePlacement,
   isRootOrchestrator,
@@ -26,23 +26,22 @@ const execFileAsync = promisify(execFile);
 
 // ── Availability ──
 
-const commandAvailability = new Map<string, boolean>();
+let tmuxBinary: string | null | undefined;
 
-function hasCommand(command: string): boolean {
-  if (commandAvailability.has(command)) {
-    return commandAvailability.get(command)!;
+/** Absolute path of the tmux binary, or null when it is not on PATH. */
+function tmuxPath(): string | null {
+  if (tmuxBinary === undefined) {
+    try {
+      tmuxBinary =
+        execFileSync("sh", ["-c", "command -v tmux"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim() || null;
+    } catch {
+      tmuxBinary = null;
+    }
   }
-
-  let available = false;
-  try {
-    execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
-    available = true;
-  } catch {
-    available = false;
-  }
-
-  commandAvailability.set(command, available);
-  return available;
+  return tmuxBinary;
 }
 
 /**
@@ -50,7 +49,7 @@ function hasCommand(command: string): boolean {
  * `TMUX` is set by tmux in every process it spawns (shell or pane).
  */
 export function isTmuxAvailable(): boolean {
-  return !!process.env.TMUX && hasCommand("tmux");
+  return !!process.env.TMUX && tmuxPath() !== null;
 }
 
 export function isMuxAvailable(): boolean {
@@ -61,10 +60,13 @@ export function muxSetupHint(): string {
   return "Start pi inside tmux (`tmux new -A -s pi 'pi'`).";
 }
 
-function requireTmux(): void {
-  if (!isTmuxAvailable()) {
+/** Returns the tmux binary path. */
+function requireTmux(): string {
+  const path = process.env.TMUX ? tmuxPath() : null;
+  if (!path) {
     throw new Error(`tmux is required for subagents. ${muxSetupHint()}`);
   }
+  return path;
 }
 
 // ── Shell helpers ──
@@ -130,6 +132,8 @@ export interface SurfaceInfo {
   windowName: string;
   /** "parent" = split beside the root orchestrator; "overflow" = background pool window. */
   placement: "parent" | "overflow";
+  /** True when the pane was created already running the launch script; false = a shell pane to type into. */
+  launched: boolean;
 }
 
 /** Short human description of where a subagent landed. */
@@ -139,20 +143,28 @@ export function describeSurface(info: SurfaceInfo): string {
     : `in window ${info.windowName} (pane ${info.pane})`;
 }
 
-/** "unknown" = tmux could not be queried (server hiccup); callers must not treat it as gone. */
-export type PaneState = "present" | "absent" | "unknown";
+/**
+ * "dead" = the pane's process exited and tmux retained the pane (remain-on-exit).
+ * "unknown" = tmux could not be queried (server hiccup); callers must not treat it as gone.
+ */
+export type PaneState = "present" | "dead" | "absent" | "unknown";
 
 /** Explicit existence check. `display-message -t <dead pane>` exits 0 with empty output on tmux 3.8, so list all panes instead. */
 export function paneState(pane: string): PaneState {
   try {
-    return tmux(["list-panes", "-a", "-F", "#{pane_id}"]).split("\n").includes(pane) ? "present" : "absent";
+    const row = tmux(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"])
+      .split("\n")
+      .find((line) => line.startsWith(`${pane} `));
+    if (!row) return "absent";
+    return row.endsWith(" 1") ? "dead" : "present";
   } catch {
     return "unknown";
   }
 }
 
 export function paneExists(pane: string): boolean {
-  return paneState(pane) === "present";
+  const state = paneState(pane);
+  return state === "present" || state === "dead";
 }
 
 /** `display-message -p [-t target] <format>`; throws on tmux errors. */
@@ -191,10 +203,34 @@ function tagPane(pane: string): void {
   } catch {}
 }
 
-function splitInto(target: string, horizontal: boolean, cwd: string): string {
+/**
+ * Runs as the new pane's first process: turns on pane retention before
+ * anything that can fail, then becomes the real command. Retention is set
+ * from inside the pane because a pane that exits right after creation is
+ * gone before a second tmux call from outside can reach it.
+ */
+const RETAIN_THEN_EXEC = '"$1" set-option -p -t "$TMUX_PANE" remain-on-exit on; shift; exec "$@"';
+
+/**
+ * Command that runs `scriptPath` as the pane's own process, or null when the
+ * session needs the typed launch. Only sessions that start a plain zsh
+ * qualify: `-ilc` loads the login and interactive startup files without a
+ * prompt to type at.
+ */
+function directLaunchCommand(tmuxBin: string, sessionId: string, scriptPath: string): string[] | null {
+  const option = (name: string) => tmux(["show-options", "-Av", "-t", sessionId, name]);
+  const shell = option("default-shell");
+  if (basename(shell) !== "zsh" || option("default-command") !== "") return null;
+  return [
+    "sh", "-c", RETAIN_THEN_EXEC, "pi-subagent", tmuxBin,
+    shell, "-ilc", 'exec bash "$1"', "pi-subagent", scriptPath,
+  ];
+}
+
+function splitInto(target: string, horizontal: boolean, cwd: string, command: string[]): string {
   const args = ["split-window", "-d"];
   if (horizontal) args.push("-h");
-  args.push("-t", target, "-c", cwd, "-P", "-F", "#{pane_id}");
+  args.push("-t", target, "-c", cwd, "-P", "-F", "#{pane_id}", ...command);
   const pane = tmux(args);
   if (!pane.startsWith("%")) throw new Error(`Unexpected tmux split-window output: ${pane}`);
   return pane;
@@ -208,13 +244,18 @@ function windowName(windowId: string): string {
   }
 }
 
-function newOverflowWindow(sessionId: string, rootPane: string, cwd: string): SurfaceInfo {
+function newOverflowWindow(
+  sessionId: string,
+  rootPane: string,
+  cwd: string,
+  command: string[],
+): Omit<SurfaceInfo, "launched"> {
   const names = tmux(["list-windows", "-t", sessionId, "-F", "#{window_name}"]).split("\n");
   const name = nextOverflowWindowName(names);
   // -d: never steal focus. -n disables automatic-rename for this window.
   const out = tmux([
     "new-window", "-d", "-t", `${sessionId}:`, "-n", name, "-c", cwd,
-    "-P", "-F", "#{pane_id}\t#{window_id}",
+    "-P", "-F", "#{pane_id}\t#{window_id}", ...command,
   ]);
   const [pane, windowId] = out.split("\t");
   if (!pane?.startsWith("%") || !windowId) throw new Error(`Unexpected tmux new-window output: ${out}`);
@@ -236,15 +277,20 @@ function newOverflowWindow(sessionId: string, rootPane: string, cwd: string): Su
  * concurrent spawns are serialized by the JS event loop — no interleaving is
  * possible. Across processes two spawns may race and overshoot a limit by one
  * pane; that is acceptable (layouts still fit, and split failures fall back).
+ *
+ * With `scriptPath`, a zsh session starts that script as the pane's own
+ * process and retains the pane after exit; see `SurfaceInfo.launched`.
  */
 export function createSubagentSurface(
-  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; scriptPath?: string } = {},
 ): SurfaceInfo {
-  requireTmux();
+  const tmuxBin = requireTmux();
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const limits = loadPaneLimits(env);
   const { rootPane, windowId: rootWindow, sessionId } = resolveRoot(env);
+  const command = options.scriptPath ? directLaunchCommand(tmuxBin, sessionId, options.scriptPath) : null;
+  const paneCommand = command ?? [];
 
   const paneRows = tmux(["list-panes", "-s", "-t", sessionId, "-F", `#{window_id}\t#{${PANE_TAG}}`]).split("\n");
   const subagentPanes = new Map<string, number>();
@@ -265,28 +311,51 @@ export function createSubagentSurface(
     overflowWindows,
   });
 
-  let info: SurfaceInfo | null = null;
+  let placed: Omit<SurfaceInfo, "launched"> | null = null;
   if (decision.kind === "parent") {
     try {
-      const pane = splitInto(rootPane, true, cwd);
-      info = { pane, windowId: rootWindow, windowName: windowName(rootWindow), placement: "parent" };
+      const pane = splitInto(rootPane, true, cwd, paneCommand);
+      placed = { pane, windowId: rootWindow, windowName: windowName(rootWindow), placement: "parent" };
     } catch {
       // e.g. "no space for a new pane" — fall back to the overflow pool.
       decision = decidePlacement({ ...limits, isRoot: false, parentWindowSubagentPanes: 0, overflowWindows });
     }
   }
-  if (!info && decision.kind === "overflow") {
+  if (!placed && decision.kind === "overflow") {
     try {
-      const pane = splitInto(decision.windowId, false, cwd);
-      info = { pane, windowId: decision.windowId, windowName: windowName(decision.windowId), placement: "overflow" };
+      const pane = splitInto(decision.windowId, false, cwd, paneCommand);
+      placed = { pane, windowId: decision.windowId, windowName: windowName(decision.windowId), placement: "overflow" };
     } catch {
       // Window full or gone — open a fresh overflow window instead.
     }
   }
-  if (!info) info = newOverflowWindow(sessionId, rootPane, cwd);
+  if (!placed) placed = newOverflowWindow(sessionId, rootPane, cwd, paneCommand);
 
-  tagPane(info.pane);
-  rebalanceWindow(info.windowId, info.placement === "parent" ? PARENT_WINDOW_LAYOUT : OVERFLOW_WINDOW_LAYOUT);
+  tagPane(placed.pane);
+  rebalanceWindow(placed.windowId, placed.placement === "parent" ? PARENT_WINDOW_LAYOUT : OVERFLOW_WINDOW_LAYOUT);
+  return { ...placed, launched: command !== null };
+}
+
+/**
+ * Create a subagent pane running `scriptPath`. Sessions that qualify for the
+ * direct launch start it with the pane; the rest get a shell pane and the
+ * invocation typed in once the shell had `shellReadyDelayMs` to reach a prompt.
+ */
+export async function launchSubagentSurface(
+  scriptPath: string,
+  options: { cwd: string; shellReadyDelayMs: number },
+): Promise<SurfaceInfo> {
+  const info = createSubagentSurface({ cwd: options.cwd, scriptPath });
+  if (info.launched) return info;
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, options.shellReadyDelayMs));
+    runScriptInShell(info.pane, scriptPath);
+  } catch (err) {
+    try {
+      closeSurface(info.pane, info.windowId);
+    } catch {}
+    throw err;
+  }
   return info;
 }
 
@@ -389,9 +458,8 @@ export function sendCommand(surface: string, command: string): void {
 }
 
 /**
- * Send a long command to a pane by writing it to a script file first.
- * This avoids terminal line-wrapping issues that break commands exceeding the
- * pane's column width when sent character-by-character via sendCommand.
+ * Write a command to a script file so it can run without being typed out:
+ * long commands break at the pane's column width when sent key by key.
  *
  * By default the script is written to a temp directory, but callers can pass a
  * stable path (for example under session artifacts) so the exact invocation is
@@ -399,8 +467,7 @@ export function sendCommand(surface: string, command: string): void {
  *
  * Returns the script path.
  */
-export function sendLongCommand(
-  surface: string,
+export function writeCommandScript(
   command: string,
   options?: { scriptPath?: string; scriptPreamble?: string },
 ): string {
@@ -422,7 +489,22 @@ export function sendLongCommand(
   writeFileSync(scriptPath, scriptParts.join("\n") + "\n", {
     mode: 0o755,
   });
+  return scriptPath;
+}
+
+/** Type a script invocation at the pane's shell prompt. The leading space keeps it out of zsh history under HIST_IGNORE_SPACE. */
+function runScriptInShell(surface: string, scriptPath: string): void {
   sendCommand(surface, ` bash ${shellEscape(scriptPath)}`);
+}
+
+/** Write a long command to a script (see writeCommandScript) and run it at the pane's shell prompt. Returns the script path. */
+export function sendLongCommand(
+  surface: string,
+  command: string,
+  options?: { scriptPath?: string; scriptPreamble?: string },
+): string {
+  const scriptPath = writeCommandScript(command, options);
+  runScriptInShell(surface, scriptPath);
   return scriptPath;
 }
 
@@ -455,33 +537,38 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
 
 /**
  * Close a pane. Tolerates an already-gone pane (no throw). Re-balances the
- * window the pane was closed from (window id captured before kill-pane).
+ * window the pane was in; pass `windowId` so that still happens when the pane
+ * is already gone and can no longer be asked for its window.
  */
-export function closeSurface(surface: string): void {
+export function closeSurface(surface: string, windowId?: string): void {
   requireTmux();
-  let windowId = "";
-  try {
-    windowId = tmux(["display-message", "-p", "-t", surface, "#{window_id}"]);
-  } catch {}
-  const layout = windowId ? layoutForWindow(windowId) : PARENT_WINDOW_LAYOUT;
+  let win = windowId ?? "";
+  if (!win) {
+    try {
+      win = tmux(["display-message", "-p", "-t", surface, "#{window_id}"]);
+    } catch {}
+  }
+  const layout = win ? layoutForWindow(win) : PARENT_WINDOW_LAYOUT;
   try {
     tmux(["kill-pane", "-t", surface]);
   } catch (err) {
     if (paneExists(surface)) throw err;
-    return; // already gone
   }
   // If it was the last pane, tmux closed the window too; rebalance is best-effort.
-  if (windowId) rebalanceWindow(windowId, layout);
+  if (win) rebalanceWindow(win, layout);
 }
 
 // ── Exit polling ──
 
 export interface PollResult {
-  /** How the subagent exited. "pane-gone" = the pane vanished without any completion signal. */
-  reason: "done" | "sentinel" | "error" | "pane-gone" | "tmux-unreachable";
-  /** Shell exit code (from done file / marker). 0 for file-based exits; 1 for pane-gone. */
+  /**
+   * How the subagent exited. "pane-dead" = the pane's process exited without any completion signal and tmux
+   * retained the pane; "pane-gone" = the pane vanished without one.
+   */
+  reason: "done" | "sentinel" | "error" | "pane-dead" | "pane-gone" | "tmux-unreachable";
+  /** Shell exit code (from done file / marker). 0 for file-based exits; 1 for pane-dead and pane-gone. */
   exitCode: number;
-  /** Error message if reason is "error", "pane-gone" or "tmux-unreachable". */
+  /** Error message if reason is "error", "pane-dead", "pane-gone" or "tmux-unreachable". */
   errorMessage?: string;
 }
 
@@ -540,13 +627,19 @@ function checkDoneFile(doneFile?: string): PollResult | null {
 /** Consecutive "unknown" pane checks before pollForExit gives up (~30 s at 1 s interval). */
 export const TMUX_UNREACHABLE_CHECKS = 30;
 
+/** Screen lines read from a retained dead pane, and how many of them the failure report keeps. */
+const DEAD_PANE_SCREEN_LINES = 50;
+const DEAD_PANE_REPORT_LINES = 20;
+
 export const __pollForExitTest__ = { interpretExitSidecar };
 
 /**
  * Poll until the subagent exits. Checks, in order: `.exit` sidecar → done file
- * → Claude sentinel → pane existence → screen marker fallback. A pane missing
- * on two consecutive checks (with no completion file appearing) yields
- * reason "pane-gone", so a killed pane can never cause an infinite loop.
+ * → Claude sentinel → pane state → screen marker fallback. A retained dead
+ * pane ends the wait at once: its screen marker gives the exit code, otherwise
+ * the result is "pane-dead" with the pane's last output. A pane missing on two
+ * consecutive checks (with no completion file appearing) yields reason
+ * "pane-gone", so a killed pane can never cause an infinite loop.
  * Checks where tmux itself errors count as neither; if tmux stays unreachable
  * for TMUX_UNREACHABLE_CHECKS checks in a row the result is "tmux-unreachable".
  */
@@ -611,6 +704,29 @@ export async function pollForExit(
           }
         } catch {}
       }
+    } else if (state === "dead") {
+      // The process has exited, so whatever completion file exists now is final.
+      const late = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+      if (late) return late;
+      let screen = "";
+      try {
+        screen = await deps.readScreen(surface, DEAD_PANE_SCREEN_LINES);
+      } catch {}
+      const match = markerRe ? screen.match(markerRe) : null;
+      if (match) return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
+      // tmux prints its exit notice on the pane's bottom row, a screenful of blank lines below the output.
+      const output = screen
+        .split("\n")
+        .filter((line) => line.trim() !== "")
+        .slice(-DEAD_PANE_REPORT_LINES)
+        .join("\n");
+      return {
+        reason: "pane-dead",
+        exitCode: 1,
+        errorMessage:
+          `Subagent pane ${surface} exited before the subagent signalled completion.` +
+          (output ? `\n\nLast pane output:\n${output}` : ""),
+      };
     } else {
       unknownChecks = 0;
       if (++missingChecks >= 2) {

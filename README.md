@@ -33,7 +33,9 @@ export PI_SUBAGENT_MAX_PANES_PER_WINDOW=6
 
 Completion is detected via a per-launch done file (`<artifacts>/subagent-scripts/<name>-<id>.done`, written by the launch script with the exit code), with a per-launch nonce screen marker as fallback. If a subagent's pane is killed or closed, the orchestrator receives an error result (including the last assistant message) instead of waiting forever. The same happens if the tmux server stays unreachable for ~30 consecutive checks (`tmux-unreachable`); brief tmux hiccups are ignored.
 
-If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
+In tmux sessions whose `default-shell` is zsh and whose `default-command` is empty, the launch script starts with the pane through `zsh -ilc`. Your login and interactive startup files load, but nothing is typed at a prompt and nothing lands in shell history. Setup that hooks the first prompt (some direnv configurations) does not run. The pane is kept after its process exits (`remain-on-exit`) until the orchestrator has read it and closed it. If it exits without signalling completion (`pane-dead`), the error result includes the pane's last output.
+
+Other shells and sessions with a custom `default-command` get a shell pane with the launch command typed into it. If shell startup there is slow and launch commands get dropped before the prompt is ready, raise the delay:
 
 ```bash
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
