@@ -181,12 +181,6 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-catalogs:
-  default:
-    vite-plus:
-      specifier: 1.11.0
-      version: 1.11.0
-
 overrides:
   vite@*: npm:@voidzero-dev/vite-plus-core@8.4.4000
 
@@ -217,7 +211,7 @@ importers:
         specifier: ^5.9.3
         version: 5.9.3
       vite-plus:
-        specifier: 'catalog:'
+        specifier: 1.11.0
         version: 1.11.0(@types/node@26.6.12)(@vitest/ui@5.1.2)(jiti@2.7.0)(typescript@5.9.3)(yaml@2.9.0)
 
 packages:
