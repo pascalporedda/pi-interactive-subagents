@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { shellEscape } from "./launch.ts";
-import type { PaneState } from "./terminal.ts";
+import type { BackendKind, TerminalBackend } from "./terminal.ts";
 
 // ── Exit trailer (done file + unique screen marker) ──
 
@@ -49,7 +49,7 @@ export function doneMarkerRegex(nonce = "\\w+?"): RegExp {
 
 export interface PollResult {
   /** How the subagent exited. "pane-gone" = the pane vanished without any completion signal. */
-  reason: "done" | "sentinel" | "error" | "pane-dead" | "pane-gone" | "tmux-unreachable" | "rex-unreachable";
+  reason: "done" | "sentinel" | "error" | "pane-dead" | "pane-gone" | `${BackendKind}-unreachable`;
   /** Shell exit code (from done file / marker). 0 for file-based exits; 1 for pane-gone. */
   exitCode: number;
   /** Error for a failed command, closed pane or unreachable backend. */
@@ -64,7 +64,7 @@ export interface PollResult {
  * Note: ask_question does NOT write a `.exit` sidecar — it keeps the session
  * open and signals the parent via a separate `.ask` file (see deliverPendingQuestion).
  */
-function interpretExitSidecar(data: any): PollResult {
+export function interpretExitSidecar(data: any): PollResult {
   if (data?.type === "error") {
     const errorMessage =
       typeof data.errorMessage === "string" && data.errorMessage.trim() !== ""
@@ -73,12 +73,6 @@ function interpretExitSidecar(data: any): PollResult {
     return { reason: "error", exitCode: 1, errorMessage };
   }
   return { reason: "done", exitCode: 0 };
-}
-
-export interface PollDeps {
-  readScreen: (surface: string, lines: number) => Promise<string>;
-  kind?: "tmux" | "rex";
-  paneState: (surface: string) => PaneState | Promise<PaneState>;
 }
 
 function checkExitSidecar(sessionFile?: string): PollResult | null {
@@ -112,12 +106,6 @@ function checkDoneFile(doneFile?: string): PollResult | null {
 /** Consecutive "unknown" pane checks before pollForExit gives up (~30 s at 1 s interval). */
 export const UNREACHABLE_CHECKS = 30;
 
-/** Screen lines read from a retained dead pane, and how many of them the failure report keeps. */
-const DEAD_PANE_SCREEN_LINES = 50;
-const DEAD_PANE_REPORT_LINES = 20;
-
-export const __pollForExitTest__ = { interpretExitSidecar };
-
 /**
  * Poll until the subagent exits. Checks, in order: `.exit` sidecar → done file
  * → Claude sentinel → pane existence → screen marker fallback. A pane missing
@@ -139,19 +127,20 @@ export async function pollForExit(
     doneNonce?: string;
     onTick?: (elapsed: number) => void;
   },
-  deps: PollDeps,
+  deps: Pick<TerminalBackend, "kind" | "paneState" | "readScreen">,
 ): Promise<PollResult> {
   const start = Date.now();
   const markerRe = options.doneNonce ? doneMarkerRegex(options.doneNonce) : null;
   let missingChecks = 0;
   let unknownChecks = 0;
+  const checkExitFiles = () => checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
 
   for (;;) {
     if (signal.aborted) {
       throw new Error("Aborted while waiting for subagent to finish");
     }
 
-    const fileResult = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+    const fileResult = checkExitFiles();
     if (fileResult) return fileResult;
 
     // Check Claude sentinel file (written by plugin Stop hook)
@@ -168,9 +157,9 @@ export async function pollForExit(
       // Backend hiccup: neither a miss nor a sighting.
       if (++unknownChecks >= UNREACHABLE_CHECKS) {
         return {
-          reason: deps.kind === "rex" ? "rex-unreachable" : "tmux-unreachable",
+          reason: `${deps.kind}-unreachable`,
           exitCode: 1,
-          errorMessage: `${deps.kind ?? "tmux"} was unreachable for ${unknownChecks} consecutive checks while watching pane ${surface}; giving up on this subagent.`,
+          errorMessage: `${deps.kind} was unreachable for ${unknownChecks} consecutive checks while watching pane ${surface}; giving up on this subagent.`,
         };
       }
     } else if (state === "present") {
@@ -189,11 +178,11 @@ export async function pollForExit(
       }
     } else if (state === "dead") {
       // The process has exited, so whatever completion file exists now is final.
-      const late = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+      const late = checkExitFiles();
       if (late) return late;
       let screen = "";
       try {
-        screen = await deps.readScreen(surface, DEAD_PANE_SCREEN_LINES);
+        screen = await deps.readScreen(surface, 50);
       } catch {}
       const match = markerRe ? screen.match(markerRe) : null;
       if (match) return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
@@ -201,7 +190,7 @@ export async function pollForExit(
       const output = screen
         .split("\n")
         .filter((line) => line.trim() !== "")
-        .slice(-DEAD_PANE_REPORT_LINES)
+        .slice(-20)
         .join("\n");
       return {
         reason: "pane-dead",
@@ -213,7 +202,7 @@ export async function pollForExit(
     } else {
       unknownChecks = 0;
       if (++missingChecks >= 2) {
-        const late = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+        const late = checkExitFiles();
         if (late) return late;
         return {
           reason: "pane-gone",

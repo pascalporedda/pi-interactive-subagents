@@ -9,9 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createServer } from "node:http";
 
 import subagents from "../../pi-extension/subagents/index.ts";
-
-const available = spawnSync("rex", ["whoami", "--autostart=false", "--json"]).status === 0;
-const rex = (...args: string[]) => JSON.parse(execFileSync("rex", [...args, "--json"], { encoding: "utf8" }));
+import { rexAvailable, rexJson as rex } from "./harness.ts";
 
 const hasPi = spawnSync("pi", ["--version"]).status === 0;
 const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
@@ -20,7 +18,7 @@ for (const kind of ["rex", "tmux"] as const) {
   it(
     `launches, answers a question and resumes a Pi session by name in ${kind}`,
     {
-      skip: hasPi && (kind === "rex" ? available : hasTmux) ? false : `requires ${kind} and Pi`,
+      skip: hasPi && (kind === "rex" ? rexAvailable : hasTmux) ? false : `requires ${kind} and Pi`,
       timeout: 45000,
     },
     async (t) => {

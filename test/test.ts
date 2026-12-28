@@ -62,7 +62,7 @@ import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import gitReadonlyExtension, { formatGitOutput, validateGitArgs } from "../pi-extension/subagents/tools/git-readonly.ts";
 import { execFileSync } from "node:child_process";
 import {
-  __pollForExitTest__,
+  interpretExitSidecar,
   pollForExit,
   buildExitTrailer,
   doneMarkerRegex,
@@ -1779,8 +1779,6 @@ describe("subagent-done.ts", () => {
 });
 
 describe("interpretExitSidecar", () => {
-  const { interpretExitSidecar } = __pollForExitTest__;
-
   it("no longer decodes ping payloads (ask_question keeps the session open instead)", () => {
     // ask_question writes a `.ask` signal, not a `.exit` ping sidecar, so an
     // unknown `type: "ping"` payload now falls through to a clean done.
@@ -2154,6 +2152,10 @@ describe("subagent interruption", () => {
     };
   }
 
+  function sendingTo(send: (surface: string, text: string) => void) {
+    return { backend: { kind: "tmux", sendCommand: async (surface: string, text: string) => send(surface, text) } };
+  }
+
   it("registers subagent_message and not the old interrupt/resume tools", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
@@ -2255,12 +2257,12 @@ describe("subagent interruption", () => {
     const testApi = (subagentsModule as any).__test__;
     let sentSurface = "";
     let sentText = "";
-    const running = makeRunning();
-
-    const result = await testApi.steerSubagent(running, "do this\nthen that", (surface: string, text: string) => {
+    const running = makeRunning(sendingTo((surface, text) => {
       sentSurface = surface;
       sentText = text;
-    });
+    }));
+
+    const result = await testApi.steerSubagent(running, "do this\nthen that");
 
     assert.deepEqual(result, { ok: true });
     assert.equal(sentSurface, "pane-1");
@@ -2269,11 +2271,11 @@ describe("subagent interruption", () => {
 
   it("returns an explicit error when steering delivery fails", async () => {
     const testApi = (subagentsModule as any).__test__;
-    const running = makeRunning();
-
-    const result = await testApi.steerSubagent(running, "hi", async () => {
+    const running = makeRunning(sendingTo(() => {
       throw new Error("mux write failed");
-    });
+    }));
+
+    const result = await testApi.steerSubagent(running, "hi");
 
     assert.match(result.error, /Failed to deliver message/);
   });
@@ -2301,13 +2303,16 @@ describe("subagent interruption", () => {
     );
 
     try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = await withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "keep going" }, (surface: string, text: string) => {
+      runningMap.set("a1", makeRunning({
+        statusState: activeState,
+        ...sendingTo((surface, text) => {
           sentSurface = surface;
           sentText = text;
         }),
+      }));
+
+      const result = await withMockedNow(20_000, () =>
+        testApi.handleSubagentSteer({ name: "Worker", message: "keep going" }),
       );
 
       assert.equal(sentSurface, "pane-1");
@@ -2328,7 +2333,7 @@ describe("subagent interruption", () => {
     runningMap.clear();
     try {
       runningMap.set("a1", makeRunning());
-      const result = await testApi.handleSubagentSteer({ name: "Worker", message: "  " }, () => {});
+      const result = await testApi.handleSubagentSteer({ name: "Worker", message: "  " });
       assert.match(result.content[0].text, /`message` is required/);
     } finally {
       runningMap.clear();
@@ -2356,12 +2361,15 @@ describe("subagent interruption", () => {
     );
 
     try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = await withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "go" }, () => {
+      runningMap.set("a1", makeRunning({
+        statusState: activeState,
+        ...sendingTo(() => {
           throw new Error("mux write failed");
         }),
+      }));
+
+      const result = await withMockedNow(20_000, () =>
+        testApi.handleSubagentSteer({ name: "Worker", message: "go" }),
       );
 
       assert.match(result.content[0].text, /Failed to deliver message/);
@@ -2805,23 +2813,22 @@ describe("exit trailer / marker", () => {
 
 describe("pollForExit", () => {
   const signal = new AbortController().signal;
+  const tmuxDeps = (paneState: () => PaneState, readScreen = async () => "") => ({
+    kind: "tmux" as const,
+    paneState: async () => paneState(),
+    readScreen,
+  });
 
   it("returns pane-gone after two consecutive missing checks", async () => {
     let checks = 0;
-    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
-      paneState: () => (checks++, "absent"),
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, tmuxDeps(() => (checks++, "absent")));
     assert.equal(result.reason, "pane-gone");
     assert.equal(checks, 2);
   });
 
   it("does not report pane-gone on a single transient miss", async () => {
     let n = 0;
-    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
-      paneState: () => (n++ !== 0 ? "present" : "absent"),
-      readScreen: async () => (n > 2 ? `${MARKER_PREFIX}nabc_3__` : ""),
-    });
+    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, tmuxDeps(() => (n++ !== 0 ? "present" : "absent"), async () => (n > 2 ? `${MARKER_PREFIX}nabc_3__` : "")));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 3 });
   });
 
@@ -2834,10 +2841,7 @@ describe("pollForExit", () => {
       doneFile,
       doneNonce: "nabc",
       onTick: () => { if (++ticks === 2) writeFileSync(doneFile, "7\n"); },
-    }, {
-      paneState: () => "present",
-      readScreen: async () => `${MARKER_PREFIX}nzzz_0__`,
-    });
+    }, tmuxDeps(() => "present", async () => `${MARKER_PREFIX}nzzz_0__`));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 7 });
     assert.equal(existsSync(doneFile), false);
     rmSync(dir, { recursive: true, force: true });
@@ -2847,10 +2851,7 @@ describe("pollForExit", () => {
     const dir = createTestDir();
     const doneFile = join(dir, "w.done");
     let checks = 0;
-    const result = await pollForExit("%9", signal, { interval: 1, doneFile }, {
-      paneState: () => { if (++checks === 2) writeFileSync(doneFile, "0"); return "absent"; },
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1, doneFile }, tmuxDeps(() => { if (++checks === 2) writeFileSync(doneFile, "0"); return "absent"; }));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
     rmSync(dir, { recursive: true, force: true });
   });
@@ -2859,20 +2860,14 @@ describe("pollForExit", () => {
     // absent, unknown x5, absent: the unknowns neither reach pane-gone nor reset the miss count.
     const states: PaneState[] = ["absent", "unknown", "unknown", "unknown", "unknown", "unknown", "absent"];
     let i = 0;
-    const result = await pollForExit("%9", signal, { interval: 1 }, {
-      paneState: () => states[i++],
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1 }, tmuxDeps(() => states[i++]));
     assert.equal(result.reason, "pane-gone");
     assert.equal(i, states.length);
   });
 
   it("gives up with tmux-unreachable after prolonged tmux errors", async () => {
     let i = 0;
-    const result = await pollForExit("%9", signal, { interval: 1 }, {
-      paneState: () => (i++, "unknown"),
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1 }, tmuxDeps(() => (i++, "unknown")));
     assert.equal(result.reason, "tmux-unreachable");
     assert.equal(result.exitCode, 1);
     assert.match(result.errorMessage ?? "", /tmux was unreachable/);
@@ -2892,10 +2887,7 @@ describe("pollForExit", () => {
         assert.equal(existsSync(doneFile), true);
         if (ticks === 3) writeFileSync(doneFile, "5\n");
       },
-    }, {
-      paneState: () => "present",
-      readScreen: async () => "",
-    });
+    }, tmuxDeps(() => "present"));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 5 });
     rmSync(dir, { recursive: true, force: true });
   });

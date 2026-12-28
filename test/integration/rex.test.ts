@@ -1,6 +1,6 @@
 import { it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,14 +9,12 @@ import { createBackend } from "../../pi-extension/subagents/terminal.ts";
 import { createRexBackend } from "../../pi-extension/subagents/rex.ts";
 import { pollForExit, prepareExitTrailer } from "../../pi-extension/subagents/completion.ts";
 import { writeLaunchScript } from "../../pi-extension/subagents/launch.ts";
-
-const available = spawnSync("rex", ["whoami", "--autostart=false", "--json"]).status === 0;
-const rex = (...args: string[]) => JSON.parse(execFileSync("rex", [...args, "--json"], { encoding: "utf8" }));
+import { rexAvailable, rexJson as rex } from "./harness.ts";
 
 it(
   "groups Rex agents, preserves focus, steers and cleans up",
   {
-    skip: available ? false : "requires a running Rex server and rex on PATH",
+    skip: rexAvailable ? false : "requires a running Rex server and rex on PATH",
     timeout: 45000,
   },
   async (t) => {
@@ -42,7 +40,9 @@ it(
     process.env.PI_SUBAGENT_MAX_PANES_PER_WINDOW = "4";
     const backend = createBackend(dir);
     assert.equal(backend.kind, "rex");
-    const create = () => backend.createSubagentSurface({ cwd: dir });
+    const idle = join(dir, "idle.sh");
+    writeLaunchScript(idle, "sleep 600");
+    const create = () => backend.launchSubagentSurface(idle, { cwd: dir, shellReadyDelayMs: 0 });
     const panes = await Promise.all(Array.from({ length: 5 }, create));
     const groups = Map.groupBy(panes, (p) => p.windowId);
     assert.deepEqual([...groups.values()].map((g) => g.length).sort(), [1, 4]);
@@ -62,7 +62,7 @@ it(
     const nested = createRexBackend(join(dir, "child"));
     const scriptPath = join(dir, "test launch.sh");
     const trailer = prepareExitTrailer(scriptPath);
-    writeLaunchScript(`read -r answer; test "$answer" = 'hello world'${trailer.trailer}`, { scriptPath });
+    writeLaunchScript(scriptPath, `read -r answer; test "$answer" = 'hello world'${trailer.trailer}`);
     const child = await nested.launchSubagentSurface(scriptPath, { cwd: dir, shellReadyDelayMs: 60000 });
     assert.equal(child.launched, true);
     assert.equal(child.windowId, full[0].windowId);
@@ -78,7 +78,7 @@ it(
     }
     assert.equal(windows().windows.length, 1);
 
-    writeLaunchScript("echo direct-rex-failure; exit 7", { scriptPath });
+    writeLaunchScript(scriptPath, "echo direct-rex-failure; exit 7");
     const failed = await backend.launchSubagentSurface(scriptPath, { cwd: dir, shellReadyDelayMs: 60000 });
     const failure = await pollForExit(failed.pane, AbortSignal.timeout(8000), { interval: 100 }, backend);
     assert.equal(failure.reason, "pane-dead");
@@ -100,7 +100,7 @@ it(
     delete process.env.PI_SUBAGENT_ROOT_PANE;
     process.env.REX_BLOCK = user;
     const secondRoot = createRexBackend(dir);
-    const other = await secondRoot.createSubagentSurface({ cwd: dir });
+    const other = await secondRoot.launchSubagentSurface(idle, { cwd: dir, shellReadyDelayMs: 0 });
     assert.notEqual(other.windowId, another.windowId);
     process.env.REX_BLOCK = root;
     checkFocus("other");
@@ -110,47 +110,5 @@ it(
     }
     assert.equal(await backend.paneState(user), "present");
     assert.equal(windows().active_window_id, first.window_id);
-  },
-);
-
-it(
-  "prefers tmux inside Rex and honors an explicit Rex override",
-  {
-    skip: available && spawnSync("tmux", ["-V"]).status === 0 ? false : "requires Rex and tmux",
-  },
-  async (t) => {
-    const saved = { ...process.env };
-    t.after(() => {
-      process.env = saved;
-    });
-    const dir = mkdtempSync(join(tmpdir(), "pi-nested-"));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const socket = `pi-nested-${process.pid}`;
-    const tmux = (...args: string[]) =>
-      execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8" }).trim();
-    const session = JSON.parse(
-      execFileSync("rex", ["new", "--json", "--", "tmux", "-L", socket, "-f", "/dev/null", "new-session"], {
-        encoding: "utf8",
-      }),
-    );
-    t.after(() => {
-      spawnSync("tmux", ["-L", socket, "kill-server"]);
-      spawnSync("rex", ["kill", session.session_id]);
-    });
-    for (let n = 0; n < 30 && spawnSync("tmux", ["-L", socket, "has-session"]).status !== 0; n++) await sleep(100);
-    process.env.TMUX = tmux("display-message", "-p", "#{socket_path},#{pid},0");
-    process.env.TMUX_PANE = tmux("display-message", "-p", "#{pane_id}");
-    process.env.REX_BLOCK = tmux("show-environment", "-g", "REX_BLOCK").split("=")[1];
-    assert.equal(process.env.REX_BLOCK, session.initial_windows[0].block_ids[0]);
-    delete process.env.PI_SUBAGENT_ROOT_PANE;
-    delete process.env.PI_SUBAGENT_POOL_DIR;
-    for (const setting of ["auto", "rex"]) {
-      process.env.PI_SUBAGENT_BACKEND = setting;
-      const backend = createBackend(dir);
-      assert.equal(backend.kind, setting === "auto" ? "tmux" : "rex");
-      const { pane } = await backend.createSubagentSurface({ cwd: dir });
-      assert.match(pane, setting === "auto" ? /^%/ : /^block:/);
-      await backend.closeSurface(pane);
-    }
   },
 );

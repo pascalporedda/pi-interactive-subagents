@@ -8,7 +8,7 @@
  * - Poll for file creation and screen output
  * - Clean up panes and temp files after tests
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
@@ -23,7 +23,7 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import {
-  isMuxAvailable,
+  isTmuxAvailable,
   createSurface,
   createSurfaceSplit,
   sendCommand,
@@ -33,9 +33,16 @@ import {
 } from "../../pi-extension/subagents/tmux.ts";
 import { shellEscape, writeLaunchScript, scriptCommand } from "../../pi-extension/subagents/launch.ts";
 
-function sendLongCommand(surface: string, command: string, options?: { scriptPath?: string }) {
-  sendCommand(surface, scriptCommand(writeLaunchScript(command, options)));
+function sendLongCommand(surface: string, command: string, scriptPath = join(mkdtempSync(join(tmpdir(), "pi-cmd-")), "cmd.sh")) {
+  writeLaunchScript(scriptPath, command);
+  sendCommand(surface, scriptCommand(scriptPath));
 }
+
+/** True when a Rex server answers without being autostarted. */
+export const rexAvailable = spawnSync("rex", ["whoami", "--autostart=false", "--json"]).status === 0;
+
+/** Run a Rex CLI command and parse its JSON output. */
+export const rexJson = (...args: string[]) => JSON.parse(execFileSync("rex", [...args, "--json"], { encoding: "utf8" }));
 
 // Re-export tmux primitives for tests
 export {
@@ -83,7 +90,7 @@ export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
  * Returns ["tmux"] or [].
  */
 export function getAvailableBackends(): string[] {
-  return isMuxAvailable() ? ["tmux"] : [];
+  return isTmuxAvailable() ? ["tmux"] : [];
 }
 
 export function focusSurface(surface: string): void {
@@ -229,9 +236,7 @@ export function startPi(
     .filter(Boolean)
     .join(" ");
 
-  sendLongCommand(surface, `${cmd}; echo '__TEST_DONE_'$?'__'`, {
-    scriptPath: join(testDir, `test-launch-${Date.now()}.sh`),
-  });
+  sendLongCommand(surface, `${cmd}; echo '__TEST_DONE_'$?'__'`, join(testDir, `test-launch-${Date.now()}.sh`));
 }
 
 // ── Polling helpers ──

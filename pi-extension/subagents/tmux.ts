@@ -52,19 +52,11 @@ export function isTmuxAvailable(): boolean {
   return !!process.env.TMUX && tmuxPath() !== null;
 }
 
-export function isMuxAvailable(): boolean {
-  return isTmuxAvailable();
-}
-
-export function muxSetupHint(): string {
-  return "Start pi inside tmux (`tmux new -A -s pi 'pi'`).";
-}
-
 /** Returns the tmux binary path. */
-function requireTmux(): string {
+export function requireTmux(): string {
   const path = process.env.TMUX ? tmuxPath() : null;
   if (!path) {
-    throw new Error(`tmux is required for subagents. ${muxSetupHint()}`);
+    throw new Error("tmux is required for subagents. Start pi inside tmux (`tmux new -A -s pi 'pi'`).");
   }
   return path;
 }
@@ -348,7 +340,6 @@ export function createSurfaceSplit(
   fromSurface?: string,
 ): string {
   void name;
-  requireTmux();
 
   const args = ["split-window", "-d"];
   if (direction === "left" || direction === "right") {
@@ -379,7 +370,6 @@ export function createSurfaceSplit(
  * then submitted with Enter.
  */
 export function sendCommand(surface: string, command: string): void {
-  requireTmux();
   execFileSync("tmux", ["send-keys", "-t", surface, "-l", command], { encoding: "utf8" });
   execFileSync("tmux", ["send-keys", "-t", surface, "Enter"], { encoding: "utf8" });
 }
@@ -388,7 +378,6 @@ export function sendCommand(surface: string, command: string): void {
  * Read the screen contents of a pane (sync).
  */
 export function readScreen(surface: string, lines = 50): string {
-  requireTmux();
   return execFileSync(
     "tmux",
     ["capture-pane", "-p", "-J", "-t", surface, "-S", `-${Math.max(1, lines)}`],
@@ -402,7 +391,6 @@ export function readScreen(surface: string, lines = 50): string {
  * Read the screen contents of a pane (async).
  */
 export async function readScreenAsync(surface: string, lines = 50): Promise<string> {
-  requireTmux();
   const { stdout } = await execFileAsync(
     "tmux",
     ["capture-pane", "-p", "-J", "-t", surface, "-S", `-${Math.max(1, lines)}`],
@@ -417,7 +405,6 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
  * is already gone and can no longer be asked for its window.
  */
 export function closeSurface(surface: string, windowId?: string): void {
-  requireTmux();
   let win = windowId ?? "";
   if (!win) {
     try {

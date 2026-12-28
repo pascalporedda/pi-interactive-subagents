@@ -1052,28 +1052,21 @@ function resolveRunningByName(name: string):
  * collapsed to spaces because each newline submits a turn in the child's TUI
  * editor; a multi-line message would otherwise fire as several partial turns.
  */
-async function steerSubagent(
-  running: RunningSubagent,
-  message: string,
-  send?: (surface: string, command: string) => void | Promise<void>,
-): Promise<{ ok: true } | { error: string }> {
+async function steerSubagent(running: RunningSubagent, message: string): Promise<{ ok: true } | { error: string }> {
   const flattened = message.replace(/\s*\n\s*/g, " ").trim();
   try {
-    await (send ?? running.backend.sendCommand)(running.surface, flattened);
+    await running.backend.sendCommand(running.surface, flattened);
     return { ok: true };
   } catch (error: any) {
     return {
       error:
-        `Failed to deliver message to subagent "${running.name}" via ${running.backend?.kind ?? "terminal"}: ` +
+        `Failed to deliver message to subagent "${running.name}" via ${running.backend.kind}: ` +
         `${error?.message ?? String(error)}`,
     };
   }
 }
 
-async function handleSubagentSteer(
-  params: { name?: string; message?: string },
-  send?: (surface: string, command: string) => void | Promise<void>,
-) {
+async function handleSubagentSteer(params: { name?: string; message?: string }) {
   const message = params.message?.trim();
   if (!message) {
     const err = "`message` is required to steer a running subagent.";
@@ -1092,7 +1085,7 @@ async function handleSubagentSteer(
   const now = Date.now();
   observeRunningSubagent(running, now);
 
-  const steer = await steerSubagent(running, message, send);
+  const steer = await steerSubagent(running, message);
   if ("error" in steer) {
     return {
       content: [{ type: "text" as const, text: steer.error }],
@@ -1231,7 +1224,6 @@ function terminalEnvironment(backend: TerminalBackend): string[] {
   const values = [
     `PI_SUBAGENT_ROOT_PANE=${shellEscape(backend.rootPane)}`,
     `PI_SUBAGENT_BACKEND=${backend.kind}`,
-    backend.kind === "rex" ? 'PI_SUBAGENT_SURFACE="$REX_BLOCK"' : 'PI_SUBAGENT_SURFACE="$TMUX_PANE"',
   ];
   if (backend.poolDir) values.push(`PI_SUBAGENT_POOL_DIR=${shellEscape(backend.poolDir)}`);
   return values;
@@ -1256,14 +1248,11 @@ async function startLaunchScript(backend: TerminalBackend, options: {
 }): Promise<StartedLaunch> {
   const { scriptPath } = options;
   const { doneNonce, doneFile, trailer } = prepareExitTrailer(scriptPath);
-  writeLaunchScript(`${options.command}${trailer}`, {
-    scriptPath,
-    scriptPreamble: [
-      `# ${options.title}`,
-      `# Generated: ${new Date().toISOString()}`,
-      ...(options.notes ?? []).map((note) => `# ${note}`),
-    ].join("\n"),
-  });
+  writeLaunchScript(scriptPath, `${options.command}${trailer}`, [
+    `# ${options.title}`,
+    `# Generated: ${new Date().toISOString()}`,
+    ...(options.notes ?? []).map((note) => `# ${note}`),
+  ]);
   try {
     const created = await backend.launchSubagentSurface(scriptPath, {
       cwd: options.cwd,
@@ -1667,9 +1656,9 @@ async function watchSubagent(
     if (running.doneFile) rmSync(running.doneFile, { force: true });
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
-    if (result.reason === "pane-dead" || result.reason === "pane-gone" ||
-        result.reason === "tmux-unreachable" || result.reason === "rex-unreachable") {
-      if (result.reason === "pane-dead" || result.reason === "pane-gone") await safeCloseSurface(running);
+    const paneLost = result.reason === "pane-dead" || result.reason === "pane-gone";
+    if (paneLost || result.reason.endsWith("-unreachable")) {
+      if (paneLost) await safeCloseSurface(running);
       runningSubagents.delete(running.id);
       const lastMessage =
         running.cli !== "claude" && existsSync(sessionFile)

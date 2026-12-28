@@ -1,6 +1,5 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 
 // ── Shell helpers ──
 
@@ -12,29 +11,12 @@ export function shellEscape(s: string): string {
  * Write the launch script before creating the pane.
  * This avoids terminal line-wrapping issues that break commands exceeding the
  * pane's column width when sent character-by-character via sendCommand.
- *
- * By default the script is written to a temp directory, but callers can pass a
- * stable path (for example under session artifacts) so the exact invocation is
+ * The script lives under session artifacts so the exact invocation is
  * preserved for debugging.
- *
- * Returns the script path.
  */
-export function writeLaunchScript(command: string, options?: { scriptPath?: string; scriptPreamble?: string }): string {
-  const scriptPath =
-    options?.scriptPath ??
-    join(tmpdir(), "pi-subagent-scripts", `cmd-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.sh`);
+export function writeLaunchScript(scriptPath: string, command: string, preamble: string[] = []): void {
   mkdirSync(dirname(scriptPath), { recursive: true });
-
-  const scriptParts = ["#!/bin/bash"];
-  if (options?.scriptPreamble) {
-    scriptParts.push(options.scriptPreamble.trimEnd());
-  }
-  scriptParts.push(command);
-
-  writeFileSync(scriptPath, scriptParts.join("\n") + "\n", {
-    mode: 0o755,
-  });
-  return scriptPath;
+  writeFileSync(scriptPath, ["#!/bin/bash", ...preamble, command].join("\n") + "\n", { mode: 0o755 });
 }
 
 export function scriptCommand(path: string): string {

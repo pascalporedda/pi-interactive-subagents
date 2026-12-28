@@ -30,11 +30,10 @@ export interface TerminalBackend {
   kind: BackendKind;
   rootPane: string;
   poolDir?: string;
-  createSubagentSurface(options: { cwd: string }): Promise<SurfaceInfo>;
   launchSubagentSurface(scriptPath: string, options: { cwd: string; shellReadyDelayMs: number }): Promise<SurfaceInfo>;
   sendCommand(pane: string, text: string): Promise<void>;
   readScreen(pane: string, lines: number): Promise<string>;
-  paneState(pane: string): PaneState | Promise<PaneState>;
+  paneState(pane: string): Promise<PaneState>;
   closeSurface(pane: string, windowId?: string): Promise<void>;
 }
 
@@ -54,7 +53,7 @@ export function createBackend(artifactDir: string): TerminalBackend {
   const setting = config && typeof config === "object" && "backend" in config ? config.backend : undefined;
   const kind = selectBackend(setting, process.env);
   if (kind === "rex") return createRexBackend(artifactDir);
-  if (!tmux.isTmuxAvailable()) throw new Error(tmux.muxSetupHint());
+  tmux.requireTmux();
   if (process.env.TMUX_PANE && tmux.paneState(process.env.TMUX_PANE) !== "present") {
     throw new Error("Cannot reach the current tmux pane. Restart Pi inside a live tmux pane.");
   }
@@ -62,11 +61,10 @@ export function createBackend(artifactDir: string): TerminalBackend {
   return {
     kind,
     rootPane,
-    createSubagentSurface: async (options) => tmux.createSubagentSurface(options),
     launchSubagentSurface: tmux.launchSubagentSurface,
     sendCommand: async (pane, text) => tmux.sendCommand(pane, text),
     readScreen: tmux.readScreenAsync,
-    paneState: tmux.paneState,
+    paneState: async (pane) => tmux.paneState(pane),
     closeSurface: async (pane, windowId) => tmux.closeSurface(pane, windowId),
   };
 }

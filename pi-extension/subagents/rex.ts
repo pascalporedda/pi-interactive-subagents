@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
-import { loadPaneLimits } from "./placement.ts";
-import { allocateRexPane } from "./rex-pool.ts";
+import { lock } from "proper-lockfile";
+import { loadPaneLimits, nextOverflowWindowName } from "./placement.ts";
 import type { TerminalBackend } from "./terminal.ts";
 
 const execute = promisify(execFile);
@@ -36,7 +38,13 @@ function list(value: unknown): Record<string, unknown>[] {
   return value;
 }
 
-export function parseWindows(raw: string, root: string) {
+interface RexTab {
+  id: string;
+  label: string;
+  panes: string[];
+}
+
+export function parseWindows(raw: string, root: string): { session: string; tabs: RexTab[] } {
   const data = JSON.parse(raw);
   const session = id(data.session_id, "session");
   const tabs = list(data.windows).map((window) => ({
@@ -48,67 +56,90 @@ export function parseWindows(raw: string, root: string) {
   return { session, tabs };
 }
 
+/** Pane IDs this root's agents own, per tab, in tab creation order. */
+async function readPool(path: string): Promise<Record<string, string[]>> {
+  try {
+    return JSON.parse(await readFile(path, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+}
+
 export function createRexBackend(artifactDir: string, run = rex): TerminalBackend {
   if (!process.env.REX_BLOCK) throw new Error("Missing REX_BLOCK. Start Pi inside a Rex terminal.");
   const rootPane = id(process.env.PI_SUBAGENT_ROOT_PANE || process.env.REX_BLOCK, "block");
   const poolDir = process.env.PI_SUBAGENT_POOL_DIR || artifactDir;
+  const poolPath = join(poolDir, `rex-${rootPane}.json`);
   let session: string | undefined;
   const closeSurface = async (pane: string) => {
-    await run("block", "close", id(pane, "block"));
+    await run("block", "close", pane);
   };
-  function create({ cwd }: { cwd: string }, scriptPath?: string) {
-    const existing = new Set<string>();
-    return allocateRexPane({
-      dir: poolDir,
-      root: rootPane,
-      limit: loadPaneLimits().maxPanesPerWindow,
-      async inspect() {
+  return {
+    kind: "rex",
+    rootPane,
+    poolDir,
+    // All descendants allocate under the same lock. Only live IDs in their original
+    // window count. A moved or user-added pane makes the tab ineligible for splits.
+    async launchSubagentSurface(scriptPath, { cwd }) {
+      await mkdir(poolDir, { recursive: true });
+      const release = await lock(poolPath, {
+        realpath: false,
+        retries: { retries: 80, minTimeout: 40, maxTimeout: 250, randomize: true },
+      });
+      try {
         const snapshot = parseWindows(await run("window", "ls", "-s", rootPane, "--json"), rootPane);
-        for (const tab of snapshot.tabs) for (const pane of tab.panes) existing.add(pane);
         session = snapshot.session;
-        return snapshot;
-      },
-      async open(sessionId, windowName, tab) {
+        const previous = await readPool(poolPath);
+        const pool: Record<string, string[]> = {};
+        const available: RexTab[] = [];
+        for (const tabId of Object.keys(previous)) {
+          const tab = snapshot.tabs.find((t) => t.id === tabId);
+          if (!tab) continue;
+          const owned = tab.panes.filter((pane) => previous[tabId].includes(pane));
+          if (!owned.length) continue;
+          pool[tabId] = owned;
+          if (owned.length === tab.panes.length) available.push(tab);
+        }
+        const limit = loadPaneLimits().maxPanesPerWindow;
+        const tab = available.find((t) => t.panes.length < limit);
+        const windowName = tab?.label ?? nextOverflowWindowName(snapshot.tabs.map((t) => t.label));
         // Split the first pair side by side, then split each column below.
         const count = tab?.panes.length ?? 0;
         const command = tab
           ? ["split", "-b", tab.panes[(count - 1) % 2], count === 1 ? "--split=right" : "--split=below"]
           : ["window", "new", windowName];
         // Rex starts the script with the pane. Keep the final screen until the watcher reads it.
-        const launch = scriptPath ? ["--interactive", "--keep-open", "--", "bash", scriptPath] : [];
         const response = JSON.parse(
-          await run(...command, "-s", sessionId, "-c", cwd, "--focus=false", "--json", ...launch),
+          await run(...command, "-s", session, "-c", cwd, "--focus=false", "--json",
+            "--interactive", "--keep-open", "--", "bash", scriptPath),
         );
         const pane = id(response.block_ids?.[0], "block");
-        if (existing.has(pane)) throw new Error("Rex did not return a new pane");
+        const windowId = tab?.id ?? id(response.window_id, "window");
         try {
-          const windowId = tab?.id ?? id(response.window_id, "window");
-          return { pane, windowId, windowName, placement: "overflow", launched: !!scriptPath };
+          (pool[windowId] ??= []).push(pane);
+          await writeFile(poolPath + ".tmp", JSON.stringify(pool), { mode: 0o600 });
+          await rename(poolPath + ".tmp", poolPath);
         } catch (error) {
           await closeSurface(pane).catch(() => {});
           throw error;
         }
-      },
-      close: closeSurface,
-    });
-  }
-  return {
-    kind: "rex",
-    rootPane,
-    poolDir,
-    createSubagentSurface: create,
-    launchSubagentSurface: (scriptPath, options) => create(options, scriptPath),
+        return { pane, windowId, windowName, placement: "overflow", launched: true };
+      } finally {
+        await release();
+      }
+    },
     async sendCommand(pane, text) {
-      await run("send", "-b", id(pane, "block"), "--", text);
+      await run("send", "-b", pane, "--", text);
       await run("send-key", "-b", pane, "enter");
     },
     async readScreen(pane, lines) {
-      const output = await run("capture", "-b", id(pane, "block"), "--unwrap", "--trim");
+      const output = await run("capture", "-b", pane, "--unwrap", "--trim");
       return output.trimEnd().split("\n").slice(-lines).join("\n");
     },
     async paneState(pane) {
       try {
-        const process = JSON.parse(await run("block", "call", "-b", id(pane, "block"), "process", "{}"));
+        const process = JSON.parse(await run("block", "call", "-b", pane, "process", "{}"));
         if (process.last_exit === null) return "present";
         if (Number.isInteger(process.last_exit?.exit_code)) return "dead";
         return "unknown";
@@ -117,8 +148,7 @@ export function createRexBackend(artifactDir: string, run = rex): TerminalBacken
       }
       try {
         const data = JSON.parse(await run("block", "ls", "-s", session ?? rootPane, "--json"));
-        const blocks = list(data.blocks).map((block) => id(block.block_id, "block"));
-        return blocks.includes(pane) ? "unknown" : "absent";
+        return list(data.blocks).some((block) => block.block_id === pane) ? "unknown" : "absent";
       } catch {
         return "unknown";
       }
