@@ -7,6 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createServer } from 'node:http';
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionHandler,
+	SessionShutdownEvent,
+	SessionStartEvent,
+} from '@mariozechner/pi-coding-agent';
 
 import subagents from '../../pi-extension/subagents/index.ts';
 import { rexAvailable, rexJson as rex } from './harness.ts';
@@ -37,7 +44,10 @@ for (const kind of ['rex', 'tmux'] as const) {
 				t.onTestFinished(() => {
 					execFileSync('rex', ['kill', session]);
 				});
-				process.env.REX_BLOCK = first.block_ids[0];
+				assert.ok(first);
+				const [root] = first.block_ids;
+				assert.ok(root);
+				process.env.REX_BLOCK = root;
 				process.env.PI_SUBAGENT_BACKEND = 'rex';
 				checkCleanup = () => assert.equal(rex('window', 'ls', '-s', session).windows.length, 1);
 			} else {
@@ -114,47 +124,75 @@ for (const kind of ['rex', 'tmux'] as const) {
 					},
 				}),
 			);
-			const tools = new Map();
+			const tools = new Map<string, Pick<Parameters<ExtensionAPI['registerTool']>[0], 'execute'>>();
 			const messages: string[] = [];
 			const questions: string[] = [];
-			let shutdown = () => {};
-			subagents({
-				on(event: string, handler: () => void) {
-					if (event === 'session_shutdown') shutdown = handler;
-					if (event === 'session_start') handler();
-				},
-				registerTool(tool: { name: string }) {
-					tools.set(tool.name, tool);
-				},
-				registerCommand() {},
-				registerMessageRenderer() {},
-				sendMessage(msg: { customType: string; content: string }) {
-					if (msg.customType === 'subagent_question') questions.push(msg.content);
-					if (msg.customType === 'subagent_result') messages.push(msg.content);
-				},
-			} as any);
-			t.onTestFinished(() => shutdown());
 			const ctx = {
 				cwd: dir,
+				hasUI: false,
 				sessionManager: {
 					getSessionFile: () => join(dir, 'parent.jsonl'),
 					getSessionId: () => 'parent',
 					getSessionDir: () => dir,
 				},
+			} as ExtensionContext;
+			const api: Pick<
+				ExtensionAPI,
+				'on' | 'registerTool' | 'registerCommand' | 'registerMessageRenderer' | 'sendMessage'
+			> = {
+				on(event: string, handler: unknown) {
+					if (event === 'session_shutdown') {
+						const shutdown = handler as ExtensionHandler<SessionShutdownEvent>;
+						t.onTestFinished(() => shutdown({ type: 'session_shutdown' }, ctx));
+					}
+					if (event === 'session_start') {
+						const start = handler as ExtensionHandler<SessionStartEvent>;
+						void start({ type: 'session_start', reason: 'startup' }, ctx);
+					}
+				},
+				registerTool(tool) {
+					tools.set(tool.name, tool);
+				},
+				registerCommand() {},
+				registerMessageRenderer() {},
+				sendMessage(msg: Parameters<ExtensionAPI['sendMessage']>[0]) {
+					if (msg.customType === 'subagent_question' || msg.customType === 'subagent_result') {
+						assert.ok(typeof msg.content === 'string');
+						(msg.customType === 'subagent_question' ? questions : messages).push(msg.content);
+					}
+				},
 			};
+			subagents(api as ExtensionAPI);
 			for (const [i, name] of ['subagent', 'subagent_message'].entries()) {
 				const params = i
 					? { name: 'worker', message: 'continue' }
 					: { name: 'worker', agent: 'rex-test', task: 'start' };
-				const result = await tools.get(name).execute('id', params, undefined, undefined, ctx);
+				const tool = tools.get(name);
+				assert.ok(tool);
+				const result = await tool.execute('id', params, undefined, undefined, ctx);
+				assert.ok(
+					result.details && typeof result.details === 'object' && 'status' in result.details,
+					JSON.stringify(result),
+				);
 				assert.equal(result.details.status, 'started', JSON.stringify(result));
 				if (i === 0) {
 					for (let n = 0; n < 50 && !questions.length; n++) await sleep(200);
 					assert.equal(questions.length, 1, JSON.stringify({ messages, requests }));
-					assert.match(questions[0], /Which color/);
-					const reply = await tools
-						.get('subagent_message')
-						.execute('reply', { name: 'worker', message: 'blue' }, undefined, undefined, ctx);
+					const [question] = questions;
+					assert.ok(question);
+					assert.match(question, /Which color/);
+					const messageTool = tools.get('subagent_message');
+					assert.ok(messageTool);
+					const reply = await messageTool.execute(
+						'reply',
+						{ name: 'worker', message: 'blue' },
+						undefined,
+						undefined,
+						ctx,
+					);
+					assert.ok(
+						reply.details && typeof reply.details === 'object' && 'status' in reply.details,
+					);
 					assert.equal(reply.details.status, 'steered');
 				}
 				for (let n = 0; n < 65 && messages.length <= i; n++) await sleep(200);

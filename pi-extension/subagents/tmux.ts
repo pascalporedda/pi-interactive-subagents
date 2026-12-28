@@ -301,7 +301,9 @@ export function createSubagentSurface(
 	const subagentPanes = new Map<string, number>();
 	for (const row of paneRows) {
 		const [win, tag] = row.split('\t');
-		if (tag === '1') subagentPanes.set(win, (subagentPanes.get(win) ?? 0) + 1);
+		if (tag !== '1') continue;
+		if (!win) throw new Error(`Unexpected tmux list-panes output: ${row}`);
+		subagentPanes.set(win, (subagentPanes.get(win) ?? 0) + 1);
 	}
 	const overflowWindows = tmux([
 		'list-windows',
@@ -311,9 +313,12 @@ export function createSubagentSurface(
 		`#{window_id}\t#{${POOL_TAG}}`,
 	])
 		.split('\n')
-		.map((row) => row.split('\t'))
-		.filter(([, pool]) => pool === rootPane)
-		.map(([win]) => ({ windowId: win, panes: subagentPanes.get(win) ?? 0 }));
+		.flatMap((row) => {
+			const [win, pool] = row.split('\t');
+			if (pool !== rootPane) return [];
+			if (!win) throw new Error(`Unexpected tmux list-windows output: ${row}`);
+			return [{ windowId: win, panes: subagentPanes.get(win) ?? 0 }];
+		});
 
 	let decision = decidePlacement({
 		...limits,
@@ -392,8 +397,7 @@ export async function launchSubagentSurface(
  * Create a new pane for a subagent (placement policy applied).
  * Returns the new pane id (e.g. `%12`).
  */
-export function createSurface(name: string): string {
-	void name; // tmux panes are not named; the pi process inside shows its own title.
+export function createSurface(_name: string): string {
 	return createSubagentSurface().pane;
 }
 
@@ -402,12 +406,10 @@ export function createSurface(name: string): string {
  * Low-level primitive (no placement policy). Returns the new pane id.
  */
 export function createSurfaceSplit(
-	name: string,
+	_name: string,
 	direction: 'left' | 'right' | 'up' | 'down',
 	fromSurface?: string,
 ): string {
-	void name;
-
 	const args = ['split-window', '-d'];
 	if (direction === 'left' || direction === 'right') {
 		args.push('-h');
@@ -423,7 +425,7 @@ export function createSurfaceSplit(
 	args.push('-P', '-F', '#{pane_id}\t#{window_id}');
 
 	const [pane, windowId] = tmux(args).split('\t');
-	if (!pane.startsWith('%')) {
+	if (!pane?.startsWith('%') || !windowId) {
 		throw new Error(`Unexpected tmux split-window output: ${pane}`);
 	}
 

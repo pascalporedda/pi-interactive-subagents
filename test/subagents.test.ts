@@ -5,7 +5,22 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { visibleWidth } from '@mariozechner/pi-tui';
-import * as subagentsModule from '../pi-extension/subagents/index.ts';
+import subagentsExtension, { __test__ as testApi } from '../pi-extension/subagents/index.ts';
+import type {
+	AgentEndEvent,
+	AgentStartEvent,
+	AgentToolResult,
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	ExtensionHandler,
+	InputEvent,
+	InputEventResult,
+	MessageRenderer,
+	Theme,
+	ToolDefinition,
+} from '@mariozechner/pi-coding-agent';
+import { TypeGuard, type TObject, type TSchema } from '@sinclair/typebox';
 
 import {
 	getLeafId,
@@ -32,7 +47,11 @@ import {
 
 import { shellEscape } from '../pi-extension/subagents/launch.ts';
 import { resolveRoot } from '../pi-extension/subagents/tmux.ts';
-import { selectBackend, type PaneState } from '../pi-extension/subagents/terminal.ts';
+import {
+	selectBackend,
+	type PaneState,
+	type TerminalBackend,
+} from '../pi-extension/subagents/terminal.ts';
 import { createRexBackend, parseWindows } from '../pi-extension/subagents/rex.ts';
 import {
 	advanceStatusState,
@@ -104,41 +123,73 @@ function withTempDir(run: (dir: string) => void) {
 	}
 }
 
-function createMockExtensionApi() {
-	const registeredTools: Array<any> = [];
-	const registeredCommands: Array<any> = [];
-	const registeredMessageRenderers: Array<any> = [];
-	const sentUserMessages: string[] = [];
-	const sentMessages: Array<any> = [];
-	return {
-		registeredTools,
-		registeredCommands,
-		registeredMessageRenderers,
-		sentUserMessages,
-		sentMessages,
-		api: {
-			on() {},
-			registerTool(tool: any) {
-				registeredTools.push(tool);
-			},
-			registerCommand(name: string, command: any) {
-				registeredCommands.push({ name, ...command });
-			},
-			registerMessageRenderer(name: string, renderer: any) {
-				registeredMessageRenderers.push({ name, renderer });
-			},
-			registerShortcut() {},
-			sendUserMessage(message: string) {
-				sentUserMessages.push(message);
-			},
-			sendMessage(message: any, options?: any) {
-				sentMessages.push({ message, options });
-			},
-			getAllTools() {
-				return [];
-			},
-		} as any,
+type MockTool = Pick<
+	ToolDefinition<TSchema, unknown, never>,
+	'name' | 'description' | 'execute' | 'renderCall'
+> & { parameters: TObject };
+type CapturedEvent = AgentStartEvent | InputEvent | AgentEndEvent;
+type CapturedHandler = ExtensionHandler<CapturedEvent, InputEventResult>;
+
+function createMockExtensionApi(
+	extension: (api: ExtensionAPI) => void = subagentsExtension,
+	on: (event: string, handler: CapturedHandler) => void = () => {},
+) {
+	const registeredTools: MockTool[] = [];
+	const registeredCommands: (Parameters<ExtensionAPI['registerCommand']>[1] & { name: string })[] =
+		[];
+	const registeredMessageRenderers: { name: string; renderer: MessageRenderer }[] = [];
+	const sentUserMessages: Parameters<ExtensionAPI['sendUserMessage']>[0][] = [];
+	const api: Pick<
+		ExtensionAPI,
+		| 'on'
+		| 'registerTool'
+		| 'registerCommand'
+		| 'registerMessageRenderer'
+		| 'registerShortcut'
+		| 'sendUserMessage'
+		| 'sendMessage'
+		| 'getAllTools'
+	> = {
+		on(event: string, handler: unknown) {
+			on(event, handler as CapturedHandler);
+		},
+		registerTool(tool) {
+			assert.ok(TypeGuard.IsObject(tool.parameters));
+			registeredTools.push({
+				name: tool.name,
+				description: tool.description,
+				parameters: tool.parameters,
+				execute: (...args) => tool.execute(...args),
+				renderCall: tool.renderCall,
+			});
+		},
+		registerCommand(name: string, command: Parameters<ExtensionAPI['registerCommand']>[1]) {
+			registeredCommands.push({ name, ...command });
+		},
+		registerMessageRenderer(name, renderer) {
+			registeredMessageRenderers.push({ name, renderer: renderer as MessageRenderer });
+		},
+		registerShortcut() {},
+		sendUserMessage(message: Parameters<ExtensionAPI['sendUserMessage']>[0]) {
+			sentUserMessages.push(message);
+		},
+		sendMessage() {},
+		getAllTools() {
+			return [];
+		},
 	};
+	extension(api as ExtensionAPI);
+	return { registeredTools, registeredCommands, registeredMessageRenderers, sentUserMessages };
+}
+
+function createMockContext(overrides: Partial<ExtensionContext> = {}): ExtensionContext {
+	return overrides as ExtensionContext;
+}
+
+function firstText({ content }: Pick<AgentToolResult<unknown>, 'content'>): string {
+	const [block] = content;
+	assert.ok(block?.type === 'text');
+	return block.text;
 }
 
 function restoreEnvVar(name: string, value: string | undefined) {
@@ -273,8 +324,10 @@ describe('session.ts', () => {
 			const file = createSessionFile(dir, [SESSION_HEADER, MODEL_CHANGE, USER_MSG, ASSISTANT_MSG]);
 			const entries = getNewEntries(file, 2);
 			assert.equal(entries.length, 2);
-			assert.equal(entries[0].id, 'user-001');
-			assert.equal(entries[1].id, 'asst-001');
+			const [user, assistant] = entries;
+			assert.ok(user && assistant);
+			assert.equal(user.id, 'user-001');
+			assert.equal(assistant.id, 'asst-001');
 		});
 
 		it('returns empty array when no new entries', () => {
@@ -399,7 +452,10 @@ describe('session.ts', () => {
 			registerName(adir, 'scout', { sessionFile: '/s/scout.jsonl', sessionId: 'id-scout' });
 			registerName(adir, 'scout-2', { sessionFile: '/s/scout2.jsonl', sessionId: 'id-scout2' });
 			const reg = readNameRegistry(adir);
-			assert.deepEqual(Object.keys(reg).sort(), ['scout', 'scout-2']);
+			assert.deepEqual(
+				Object.keys(reg).sort((a, b) => a.localeCompare(b)),
+				['scout', 'scout-2'],
+			);
 			// Overwrite scout with a new session file.
 			registerName(adir, 'scout', { sessionFile: '/s/scout-new.jsonl', sessionId: 'id-scout-new' });
 			assert.equal(resolveNameInRegistry(adir, 'scout')!.sessionFile, '/s/scout-new.jsonl');
@@ -417,25 +473,25 @@ describe('session.ts', () => {
 
 	describe('findLastAssistantMessage', () => {
 		it('finds last assistant text', () => {
-			const entries = [USER_MSG, ASSISTANT_MSG, ASSISTANT_MSG_2] as any[];
+			const entries = [USER_MSG, ASSISTANT_MSG, ASSISTANT_MSG_2];
 			const text = findLastAssistantMessage(entries);
 			assert.equal(text, 'Updated plan with details.');
 		});
 
 		it('skips thinking blocks, gets text only', () => {
-			const entries = [ASSISTANT_MSG_2] as any[];
+			const entries = [ASSISTANT_MSG_2];
 			const text = findLastAssistantMessage(entries);
 			assert.equal(text, 'Updated plan with details.');
 		});
 
 		it('skips tool results', () => {
-			const entries = [ASSISTANT_MSG, TOOL_RESULT] as any[];
+			const entries = [ASSISTANT_MSG, TOOL_RESULT];
 			const text = findLastAssistantMessage(entries);
 			assert.equal(text, 'Here is my plan...');
 		});
 
 		it('returns null when no assistant messages', () => {
-			const entries = [USER_MSG] as any[];
+			const entries = [USER_MSG];
 			assert.equal(findLastAssistantMessage(entries), null);
 		});
 
@@ -445,6 +501,7 @@ describe('session.ts', () => {
 
 		it('skips empty assistant messages and returns real content above', () => {
 			const realMsg = {
+				id: 'asst-real',
 				type: 'message',
 				message: {
 					role: 'assistant',
@@ -452,13 +509,14 @@ describe('session.ts', () => {
 				},
 			};
 			const emptyMsg = {
+				id: 'asst-empty',
 				type: 'message',
 				message: {
 					role: 'assistant',
 					content: [],
 				},
 			};
-			const entries = [realMsg, emptyMsg] as any[];
+			const entries = [realMsg, emptyMsg];
 			assert.equal(findLastAssistantMessage(entries), 'Real summary content.');
 		});
 
@@ -468,6 +526,7 @@ describe('session.ts', () => {
 			// the errorMessage fallback we'd return the stale earlier summary and
 			// the orchestrator would believe the subagent completed.
 			const earlierGood = {
+				id: 'asst-good',
 				type: 'message',
 				message: {
 					role: 'assistant',
@@ -475,6 +534,7 @@ describe('session.ts', () => {
 				},
 			};
 			const overloadError = {
+				id: 'asst-overload',
 				type: 'message',
 				message: {
 					role: 'assistant',
@@ -483,7 +543,7 @@ describe('session.ts', () => {
 					errorMessage: 'Anthropic 529 Overloaded after 3 retries',
 				},
 			};
-			const entries = [earlierGood, overloadError] as any[];
+			const entries = [earlierGood, overloadError];
 			assert.equal(
 				findLastAssistantMessage(entries),
 				'Subagent error: Anthropic 529 Overloaded after 3 retries',
@@ -494,6 +554,7 @@ describe('session.ts', () => {
 			// If the model produced text before the error (rare but possible), we
 			// prefer the actual content over the synthetic error fallback.
 			const msg = {
+				id: 'asst-partial',
 				type: 'message',
 				message: {
 					role: 'assistant',
@@ -502,11 +563,12 @@ describe('session.ts', () => {
 					errorMessage: 'stream interrupted',
 				},
 			};
-			assert.equal(findLastAssistantMessage([msg] as any[]), 'Here is partial output.');
+			assert.equal(findLastAssistantMessage([msg]), 'Here is partial output.');
 		});
 
 		it('does not invent a summary for a stop=error message with no errorMessage', () => {
 			const msg = {
+				id: 'asst-error',
 				type: 'message',
 				message: {
 					role: 'assistant',
@@ -514,7 +576,7 @@ describe('session.ts', () => {
 					stopReason: 'error',
 				},
 			};
-			assert.equal(findLastAssistantMessage([msg] as any[]), null);
+			assert.equal(findLastAssistantMessage([msg]), null);
 		});
 	});
 
@@ -530,7 +592,9 @@ describe('session.ts', () => {
 			const lines = readFileSync(file, 'utf8').trim().split('\n');
 			assert.equal(lines.length, 4); // 3 original + 1 summary
 
-			const summary = JSON.parse(lines[3]);
+			const line = lines[3];
+			assert.ok(line);
+			const summary = JSON.parse(line);
 			assert.equal(summary.type, 'branch_summary');
 			assert.equal(summary.id, id);
 			assert.equal(summary.parentId, 'user-001');
@@ -544,7 +608,9 @@ describe('session.ts', () => {
 			appendBranchSummary(file, 'branch-pt', null, 'summary');
 
 			const lines = readFileSync(file, 'utf8').trim().split('\n');
-			const summary = JSON.parse(lines[1]);
+			const line = lines[1];
+			assert.ok(line);
+			const summary = JSON.parse(line);
 			assert.equal(summary.fromId, 'branch-pt');
 		});
 	});
@@ -582,7 +648,9 @@ describe('session.ts', () => {
 			const lines = readFileSync(childFile, 'utf8').trim().split('\n');
 			assert.equal(lines.length, 1);
 
-			const header = JSON.parse(lines[0]);
+			const [line] = lines;
+			assert.ok(line);
+			const header = JSON.parse(line);
 			assert.equal(header.type, 'session');
 			assert.equal(header.parentSession, parentFile);
 			assert.equal(header.cwd, '/tmp/child-cwd');
@@ -641,7 +709,9 @@ describe('session.ts', () => {
 			// Merge entries after line 2 (the shared base)
 			const merged = mergeNewEntries(sourceFile, targetFile, 2);
 			assert.equal(merged.length, 1);
-			assert.equal(merged[0].id, 'asst-001');
+			const [entry] = merged;
+			assert.ok(entry);
+			assert.equal(entry.id, 'asst-001');
 
 			// Target should now have 3 entries
 			const targetLines = readFileSync(targetFile, 'utf8').trim().split('\n');
@@ -1192,8 +1262,7 @@ describe('status.ts', () => {
 });
 
 describe('subagent discovery', () => {
-	const testApi = (subagentsModule as any).__test__;
-
+	const spawnParams = { name: 'A', task: 'T', agent: 'scout' };
 	it('loads session-mode from frontmatter', async () => {
 		await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
 			writeAgentFile(
@@ -1256,34 +1325,22 @@ describe('subagent discovery', () => {
 
 	it('resolveEffectiveInteractive defaults to the inverse of auto-exit', () => {
 		// Autonomous agents (auto-exit: true) are NOT interactive — parent gets stall pings.
-		assert.equal(
-			testApi.resolveEffectiveInteractive({ name: 'A', task: 'T' }, { autoExit: true }),
-			false,
-		);
+		assert.equal(testApi.resolveEffectiveInteractive(spawnParams, { autoExit: true }), false);
 		// Agents without auto-exit ARE interactive — parent does not receive status transition pings.
-		assert.equal(
-			testApi.resolveEffectiveInteractive({ name: 'A', task: 'T' }, { autoExit: false }),
-			true,
-		);
-		assert.equal(testApi.resolveEffectiveInteractive({ name: 'A', task: 'T' }, {}), true);
+		assert.equal(testApi.resolveEffectiveInteractive(spawnParams, { autoExit: false }), true);
+		assert.equal(testApi.resolveEffectiveInteractive(spawnParams, {}), true);
 		// Bare spawn with no agent defs (e.g. /iterate fork) is interactive by default.
-		assert.equal(testApi.resolveEffectiveInteractive({ name: 'A', task: 'T' }, null), true);
+		assert.equal(testApi.resolveEffectiveInteractive(spawnParams, null), true);
 	});
 
 	it('resolveEffectiveInteractive honors explicit frontmatter over the auto-exit default', () => {
 		// Autonomous agent that still wants to be treated as interactive.
 		assert.equal(
-			testApi.resolveEffectiveInteractive(
-				{ name: 'A', task: 'T' },
-				{ autoExit: true, interactive: true },
-			),
+			testApi.resolveEffectiveInteractive(spawnParams, { autoExit: true, interactive: true }),
 			true,
 		);
 		// Non-auto-exit agent that opts back into stall pings.
-		assert.equal(
-			testApi.resolveEffectiveInteractive({ name: 'A', task: 'T' }, { interactive: false }),
-			false,
-		);
+		assert.equal(testApi.resolveEffectiveInteractive(spawnParams, { interactive: false }), false);
 	});
 
 	it('worker-sol is granted the spawning toolset restricted to scout and researcher', () => {
@@ -1329,45 +1386,33 @@ describe('subagent discovery', () => {
 	});
 
 	it('resolves session mode from frontmatter (standalone default)', () => {
-		assert.equal(testApi.resolveEffectiveSessionMode({ name: 'A', task: 'T' }, null), 'standalone');
+		assert.equal(testApi.resolveEffectiveSessionMode(spawnParams, null), 'standalone');
 		assert.equal(
-			testApi.resolveEffectiveSessionMode(
-				{ name: 'A', task: 'T' },
-				{ sessionMode: 'lineage-only' },
-			),
+			testApi.resolveEffectiveSessionMode(spawnParams, { sessionMode: 'lineage-only' }),
 			'lineage-only',
 		);
-		assert.equal(
-			testApi.resolveEffectiveSessionMode({ name: 'A', task: 'T' }, { sessionMode: 'fork' }),
-			'fork',
-		);
+		assert.equal(testApi.resolveEffectiveSessionMode(spawnParams, { sessionMode: 'fork' }), 'fork');
 	});
 
 	it('resolves launch behavior for standalone, lineage-only, and fork modes', () => {
-		assert.deepEqual(testApi.resolveLaunchBehavior({ name: 'A', task: 'T' }, null), {
+		assert.deepEqual(testApi.resolveLaunchBehavior(spawnParams, null), {
 			sessionMode: 'standalone',
 			seededSessionMode: null,
 			inheritsConversationContext: false,
 			taskDelivery: 'artifact',
 		});
-		assert.deepEqual(
-			testApi.resolveLaunchBehavior({ name: 'A', task: 'T' }, { sessionMode: 'lineage-only' }),
-			{
-				sessionMode: 'lineage-only',
-				seededSessionMode: 'lineage-only',
-				inheritsConversationContext: false,
-				taskDelivery: 'artifact',
-			},
-		);
-		assert.deepEqual(
-			testApi.resolveLaunchBehavior({ name: 'A', task: 'T' }, { sessionMode: 'fork' }),
-			{
-				sessionMode: 'fork',
-				seededSessionMode: 'fork',
-				inheritsConversationContext: true,
-				taskDelivery: 'direct',
-			},
-		);
+		assert.deepEqual(testApi.resolveLaunchBehavior(spawnParams, { sessionMode: 'lineage-only' }), {
+			sessionMode: 'lineage-only',
+			seededSessionMode: 'lineage-only',
+			inheritsConversationContext: false,
+			taskDelivery: 'artifact',
+		});
+		assert.deepEqual(testApi.resolveLaunchBehavior(spawnParams, { sessionMode: 'fork' }), {
+			sessionMode: 'fork',
+			seededSessionMode: 'fork',
+			inheritsConversationContext: true,
+			taskDelivery: 'direct',
+		});
 	});
 
 	it('buildSubagentToolAllowlist preserves requested tools and adds child control tools', () => {
@@ -1412,8 +1457,10 @@ describe('subagent discovery', () => {
 			const toolsIdx = parts.indexOf('--tools');
 			assert.ok(toolsIdx >= 0, 'expected --tools');
 			// The value is shell-escaped (single-quoted) before joining.
+			const toolArg = parts[toolsIdx + 1];
+			assert.ok(toolArg);
 			assert.ok(
-				parts[toolsIdx + 1].includes('read,write,safe_bash'),
+				toolArg.includes('read,write,safe_bash'),
 				'expected the tool allowlist as the --tools value',
 			);
 		});
@@ -1527,17 +1574,17 @@ describe('subagent discovery', () => {
 				].join('\n'),
 			);
 
-			const { api, registeredTools } = createMockExtensionApi();
-			(subagentsModule as any).default(api);
-
+			const { registeredTools } = createMockExtensionApi();
 			const tool = registeredTools.find((tool) => tool.name === 'subagents_list');
 			assert.ok(tool, 'expected subagents_list to be registered');
 
-			const result = await tool.execute();
-			const agents = result.details?.agents ?? [];
+			const result = await tool.execute('list', {}, undefined, undefined, createMockContext());
+			const agents = (
+				result.details as { agents: ReturnType<typeof testApi.discoverAgentDefinitions> }
+			).agents;
 
-			assert.ok(agents.some((agent: any) => agent.name === 'visible-discovery-test-agent'));
-			assert.match(result.content[0].text, /visible-discovery-test-agent/);
+			assert.ok(agents.some((agent) => agent.name === 'visible-discovery-test-agent'));
+			assert.match(firstText(result), /visible-discovery-test-agent/);
 		});
 	});
 
@@ -1555,20 +1602,20 @@ describe('subagent discovery', () => {
 				'You are the hidden agent.',
 			);
 
-			const { api, registeredTools } = createMockExtensionApi();
-			(subagentsModule as any).default(api);
-
+			const { registeredTools } = createMockExtensionApi();
 			const tool = registeredTools.find((tool) => tool.name === 'subagents_list');
 			assert.ok(tool, 'expected subagents_list to be registered');
 
-			const result = await tool.execute();
-			const agents = result.details?.agents ?? [];
+			const result = await tool.execute('list', {}, undefined, undefined, createMockContext());
+			const agents = (
+				result.details as { agents: ReturnType<typeof testApi.discoverAgentDefinitions> }
+			).agents;
 
 			assert.equal(
-				agents.some((agent: any) => agent.name === 'hidden-discovery-test-agent'),
+				agents.some((agent) => agent.name === 'hidden-discovery-test-agent'),
 				false,
 			);
-			assert.doesNotMatch(result.content[0].text, /hidden-discovery-test-agent/);
+			assert.doesNotMatch(firstText(result), /hidden-discovery-test-agent/);
 
 			const loaded = testApi.loadAgentDefaults('hidden-discovery-test-agent');
 			assert.ok(loaded, 'expected hidden agent to remain directly loadable');
@@ -1602,20 +1649,20 @@ describe('subagent discovery', () => {
 				'You are the project hidden agent.',
 			);
 
-			const { api, registeredTools } = createMockExtensionApi();
-			(subagentsModule as any).default(api);
-
+			const { registeredTools } = createMockExtensionApi();
 			const tool = registeredTools.find((tool) => tool.name === 'subagents_list');
 			assert.ok(tool, 'expected subagents_list to be registered');
 
-			const result = await tool.execute();
-			const agents = result.details?.agents ?? [];
+			const result = await tool.execute('list', {}, undefined, undefined, createMockContext());
+			const agents = (
+				result.details as { agents: ReturnType<typeof testApi.discoverAgentDefinitions> }
+			).agents;
 
 			assert.equal(
-				agents.some((agent: any) => agent.name === 'shadowed-discovery-test-agent'),
+				agents.some((agent) => agent.name === 'shadowed-discovery-test-agent'),
 				false,
 			);
-			assert.doesNotMatch(result.content[0].text, /shadowed-discovery-test-agent/);
+			assert.doesNotMatch(firstText(result), /shadowed-discovery-test-agent/);
 
 			const loaded = testApi.loadAgentDefaults('shadowed-discovery-test-agent');
 			assert.ok(loaded, 'expected project override to remain directly loadable');
@@ -1705,12 +1752,13 @@ describe('subagent-done.ts', () => {
 	describe('runningChildrenCount', () => {
 		const KEY = Symbol.for('pi-subagents/running-children-count');
 		function withGlobal(value: unknown, run: () => void) {
-			const prev = (globalThis as any)[KEY];
-			(globalThis as any)[KEY] = value;
+			const globals = globalThis as typeof globalThis & { [key: symbol]: unknown };
+			const prev = globals[KEY];
+			globals[KEY] = value;
 			try {
 				run();
 			} finally {
-				(globalThis as any)[KEY] = prev;
+				globals[KEY] = prev;
 			}
 		}
 
@@ -1763,8 +1811,7 @@ describe('subagent-done.ts', () => {
 			process.env.PI_SUBAGENT_NAME = 'scout-2';
 			process.env.PI_SUBAGENT_AGENT = 'scout';
 			process.env.PI_SUBAGENT_AUTO_EXIT = '1';
-			const mock = createMockExtensionApi();
-			subagentDoneExtension(mock.api);
+			const mock = createMockExtensionApi(subagentDoneExtension);
 			const restore = () => {
 				restoreEnvVar('PI_SUBAGENT_SESSION', saved.session);
 				restoreEnvVar('PI_SUBAGENT_NAME', saved.name);
@@ -1782,6 +1829,7 @@ describe('subagent-done.ts', () => {
 				assert.ok(names.includes('ask_question'));
 				assert.ok(!names.includes('caller_ping'));
 				const tool = mock.registeredTools.find((t) => t.name === 'ask_question');
+				assert.ok(tool);
 				assert.deepEqual(Object.keys(tool.parameters.properties), ['question']);
 				assert.match(tool.description, /orchestrator/i);
 			} finally {
@@ -1796,12 +1844,13 @@ describe('subagent-done.ts', () => {
 			const { mock, restore } = setupSubagentExtension(sessionFile);
 			try {
 				const tool = mock.registeredTools.find((t) => t.name === 'ask_question');
+				assert.ok(tool);
 				let shutdownCalled = false;
-				const ctx = {
+				const ctx = createMockContext({
 					shutdown() {
 						shutdownCalled = true;
 					},
-				} as any;
+				});
 				const out = await tool.execute(
 					'call-1',
 					{ question: 'Which API base URL?' },
@@ -1811,7 +1860,7 @@ describe('subagent-done.ts', () => {
 				);
 
 				assert.equal(shutdownCalled, false, 'ask_question must keep the session open');
-				assert.match(out.content[0].text, /wait/i);
+				assert.match(firstText(out), /wait/i);
 
 				const askFile = `${sessionFile}.ask`;
 				assert.ok(existsSync(askFile), '.ask signal file should be written');
@@ -1831,25 +1880,7 @@ describe('subagent-done.ts', () => {
 		// asking run is still open fires `input` but NOT `agent_start`, so the flag
 		// must be cleared on `input` or the session parks forever.
 		function setupCapturingExtension(sessionFile: string) {
-			const handlers = new Map<string, Array<(...args: any[]) => void>>();
-			const tools: any[] = [];
-			const api = {
-				on(event: string, handler: (...args: any[]) => void) {
-					if (!handlers.has(event)) handlers.set(event, []);
-					handlers.get(event)!.push(handler);
-				},
-				registerTool(t: any) {
-					tools.push(t);
-				},
-				registerCommand() {},
-				registerMessageRenderer() {},
-				registerShortcut() {},
-				sendUserMessage() {},
-				sendMessage() {},
-				getAllTools() {
-					return [];
-				},
-			} as any;
+			const handlers = new Map<string, CapturedHandler[]>();
 			const saved = {
 				session: process.env.PI_SUBAGENT_SESSION,
 				name: process.env.PI_SUBAGENT_NAME,
@@ -1860,9 +1891,18 @@ describe('subagent-done.ts', () => {
 			process.env.PI_SUBAGENT_NAME = 'scout-2';
 			process.env.PI_SUBAGENT_AGENT = 'scout';
 			process.env.PI_SUBAGENT_AUTO_EXIT = '1';
-			subagentDoneExtension(api);
-			const emit = (event: string, ...args: any[]) =>
-				(handlers.get(event) ?? []).forEach((h) => h(...args));
+			const { registeredTools } = createMockExtensionApi(
+				subagentDoneExtension,
+				(event, handler) => {
+					const registered = handlers.get(event);
+					if (registered) registered.push(handler);
+					else handlers.set(event, [handler]);
+				},
+			);
+			const emit = (event: CapturedEvent, overrides?: Partial<ExtensionContext>) =>
+				(handlers.get(event.type) ?? []).forEach((handler) =>
+					handler(event, createMockContext(overrides)),
+				);
 			const restore = () => {
 				restoreEnvVar('PI_SUBAGENT_SESSION', saved.session);
 				restoreEnvVar('PI_SUBAGENT_NAME', saved.name);
@@ -1870,10 +1910,15 @@ describe('subagent-done.ts', () => {
 				restoreEnvVar('PI_SUBAGENT_AUTO_EXIT', saved.autoExit);
 			};
 			const ask = async () => {
-				const tool = tools.find((t) => t.name === 'ask_question');
-				await tool.execute('c1', { question: 'v1 or v2?' }, undefined, undefined, {
-					shutdown() {},
-				});
+				const tool = registeredTools.find((t) => t.name === 'ask_question');
+				assert.ok(tool);
+				await tool.execute(
+					'c1',
+					{ question: 'v1 or v2?' },
+					undefined,
+					undefined,
+					createMockContext({ shutdown() {} }),
+				);
 			};
 			return { emit, ask, restore };
 		}
@@ -1882,14 +1927,13 @@ describe('subagent-done.ts', () => {
 			const dir = createTestDir();
 			const { emit, ask, restore } = setupCapturingExtension(join(dir, 's.jsonl'));
 			try {
-				emit('agent_start');
+				emit({ type: 'agent_start' });
 				await ask(); // sets awaitingAnswer mid-run
 				// Reply arrives MID-RUN as a steer: input fires, no new agent_start.
-				emit('input');
+				emit({ type: 'input', text: 'v1', source: 'extension' });
 				let shutdown = false;
 				emit(
-					'agent_end',
-					{ messages: [] },
+					{ type: 'agent_end', messages: [] },
 					{
 						shutdown() {
 							shutdown = true;
@@ -1907,13 +1951,12 @@ describe('subagent-done.ts', () => {
 			const dir = createTestDir();
 			const { emit, ask, restore } = setupCapturingExtension(join(dir, 's.jsonl'));
 			try {
-				emit('agent_start');
+				emit({ type: 'agent_start' });
 				await ask();
 				// No input yet — the orchestrator has not replied.
 				let shutdown = false;
 				emit(
-					'agent_end',
-					{ messages: [] },
+					{ type: 'agent_end', messages: [] },
 					{
 						shutdown() {
 							shutdown = true;
@@ -1931,12 +1974,11 @@ describe('subagent-done.ts', () => {
 			const dir = createTestDir();
 			const { emit, ask, restore } = setupCapturingExtension(join(dir, 's.jsonl'));
 			try {
-				emit('agent_start');
+				emit({ type: 'agent_start' });
 				await ask();
 				let shutdown1 = false;
 				emit(
-					'agent_end',
-					{ messages: [] },
+					{ type: 'agent_end', messages: [] },
 					{
 						shutdown() {
 							shutdown1 = true;
@@ -1945,12 +1987,11 @@ describe('subagent-done.ts', () => {
 				);
 				assert.equal(shutdown1, false, 'parks while waiting');
 				// Reply arrives as a fresh turn after the subagent had parked.
-				emit('input');
-				emit('agent_start');
+				emit({ type: 'input', text: 'v1', source: 'extension' });
+				emit({ type: 'agent_start' });
 				let shutdown2 = false;
 				emit(
-					'agent_end',
-					{ messages: [] },
+					{ type: 'agent_end', messages: [] },
 					{
 						shutdown() {
 							shutdown2 = true;
@@ -2011,26 +2052,26 @@ describe('interpretExitSidecar', () => {
 	});
 });
 describe('commands', () => {
-	it('/subagent emits a spawn tool call for a known agent', () => {
-		const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
-
-		(subagentsModule as any).default(api);
+	it('/subagent emits a spawn tool call for a known agent', async () => {
+		const { registeredCommands, sentUserMessages } = createMockExtensionApi();
 
 		const subagent = registeredCommands.find((command) => command.name === 'subagent');
 		assert.ok(subagent, 'expected /subagent to be registered');
 
-		subagent.handler('scout map the auth code', {
-			ui: { notify() {} },
-		});
+		const ui: Pick<ExtensionContext['ui'], 'notify'> = { notify() {} };
+		await subagent.handler('scout map the auth code', {
+			ui: ui as ExtensionContext['ui'],
+		} as ExtensionCommandContext);
 
 		assert.equal(sentUserMessages.length, 1);
-		assert.match(sentUserMessages[0], /agent: "scout"/);
-		assert.match(sentUserMessages[0], /map the auth code/);
+		const [message] = sentUserMessages;
+		assert.ok(typeof message === 'string');
+		assert.match(message, /agent: "scout"/);
+		assert.match(message, /map the auth code/);
 	});
 
 	it('does not register the removed /iterate or /plan commands', () => {
-		const { api, registeredCommands } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredCommands } = createMockExtensionApi();
 		assert.equal(
 			registeredCommands.find((c) => c.name === 'iterate'),
 			undefined,
@@ -2044,8 +2085,6 @@ describe('commands', () => {
 
 describe('tool registration', () => {
 	it('always resumes subagents as autonomous (auto-exit, non-interactive tracking)', () => {
-		const testApi = (subagentsModule as any).__test__;
-
 		assert.deepEqual(testApi.resolveResumeLaunchBehavior(), {
 			autoExit: true,
 			interactive: false,
@@ -2053,50 +2092,62 @@ describe('tool registration', () => {
 	});
 
 	it('rejects a top-level spawn with no agent and no fork', async () => {
-		const { api, registeredTools } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredTools } = createMockExtensionApi();
 		const subagentTool = registeredTools.find((tool) => tool.name === 'subagent');
 		assert.ok(subagentTool, 'expected subagent tool to be registered');
 
-		const result = await subagentTool.execute('call-1', { name: 'x', task: 'do it' });
-		assert.equal(result.details?.error, 'agent required');
-		assert.match(result.content[0].text, /specify which agent/i);
+		const result = await subagentTool.execute(
+			'call-1',
+			{ name: 'x', task: 'do it' },
+			undefined,
+			undefined,
+			createMockContext(),
+		);
+		assert.ok(result.details && typeof result.details === 'object' && 'error' in result.details);
+		assert.equal(result.details.error, 'agent required');
+		assert.match(firstText(result), /specify which agent/i);
 	});
 
 	it('rejects a top-level spawn naming an unknown agent', async () => {
-		const { api, registeredTools } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredTools } = createMockExtensionApi();
 		const subagentTool = registeredTools.find((tool) => tool.name === 'subagent');
 		assert.ok(subagentTool, 'expected subagent tool to be registered');
 
-		const result = await subagentTool.execute('call-1', {
-			name: 'x',
-			task: 'do it',
-			agent: 'wizard',
-		});
-		assert.equal(result.details?.error, 'unknown agent');
-		assert.match(result.content[0].text, /not a known agent/i);
+		const result = await subagentTool.execute(
+			'call-1',
+			{
+				name: 'x',
+				task: 'do it',
+				agent: 'wizard',
+			},
+			undefined,
+			undefined,
+			createMockContext(),
+		);
+		assert.ok(result.details && typeof result.details === 'object' && 'error' in result.details);
+		assert.equal(result.details.error, 'unknown agent');
+		assert.match(firstText(result), /not a known agent/i);
 	});
 
 	it('exposes a debloated schema: agent+task required, name/model/cwd optional, no override knobs', () => {
-		const { api, registeredTools } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredTools } = createMockExtensionApi();
 
 		const subagentTool = registeredTools.find((tool) => tool.name === 'subagent');
 		assert.ok(subagentTool, 'expected subagent tool to be registered');
 
 		const props = subagentTool.parameters.properties;
 		assert.deepEqual(
-			Object.keys(props).sort(),
+			Object.keys(props).sort((a, b) => a.localeCompare(b)),
 			['agent', 'cwd', 'model', 'name', 'task'],
 			'only agent/task/name/model/cwd should remain',
 		);
 		assert.deepEqual(
-			[...(subagentTool.parameters.required ?? [])].sort(),
+			[...(subagentTool.parameters.required ?? [])].sort((a, b) => a.localeCompare(b)),
 			['agent', 'task'],
 			'agent and task must be required',
 		);
 		// `name` is now optional and purely cosmetic.
+		assert.ok(typeof props.name?.description === 'string');
 		assert.match(props.name.description, /cosmetic/i);
 		// The removed override knobs must be gone.
 		for (const gone of [
@@ -2112,8 +2163,7 @@ describe('tool registration', () => {
 	});
 
 	it('renders partial subagent tool-call args without throwing', () => {
-		const { api, registeredTools } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredTools } = createMockExtensionApi();
 
 		const subagentTool = registeredTools.find((tool) => tool.name === 'subagent');
 		assert.ok(subagentTool, 'expected subagent tool to be registered');
@@ -2125,30 +2175,32 @@ describe('tool registration', () => {
 			bold(text: string) {
 				return text;
 			},
-		};
-		const rendered = subagentTool.renderCall({}, theme);
+		} as Theme;
+		const { renderCall } = subagentTool;
+		assert.ok(renderCall);
+		const rendered = renderCall({}, theme, {} as Parameters<typeof renderCall>[2]);
 		const output = rendered.render(80).join('\n');
 
 		assert.match(output, /\(unnamed\)/);
 	});
 
 	it('registers subagent_message with name + message both required (name-only addressing)', () => {
-		const { api, registeredTools } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredTools } = createMockExtensionApi();
 
 		const messageTool = registeredTools.find((tool) => tool.name === 'subagent_message');
 		assert.ok(messageTool, 'expected subagent_message tool to be registered');
 
 		const props = messageTool.parameters.properties;
 		assert.deepEqual(
-			Object.keys(props).sort(),
+			Object.keys(props).sort((a, b) => a.localeCompare(b)),
 			['message', 'name'],
 			'only name/message should remain (sessionId dropped)',
 		);
+		assert.ok(props.message && props.name);
 		assert.equal(props.message.type, 'string');
 		assert.equal(props.name.type, 'string');
 		assert.deepEqual(
-			messageTool.parameters.required?.slice().sort(),
+			messageTool.parameters.required?.slice().sort((a, b) => a.localeCompare(b)),
 			['message', 'name'],
 			'name and message should both be required',
 		);
@@ -2157,8 +2209,7 @@ describe('tool registration', () => {
 	});
 
 	it('no longer registers subagent_interrupt or subagent_resume', () => {
-		const { api, registeredTools } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredTools } = createMockExtensionApi();
 		const names = registeredTools.map((tool) => tool.name);
 		assert.equal(names.includes('subagent_interrupt'), false);
 		assert.equal(names.includes('subagent_resume'), false);
@@ -2337,33 +2388,49 @@ describe('subagent activity snapshots', () => {
 	});
 });
 
-describe('subagent interruption', () => {
-	function makeRunning(overrides: Record<string, unknown> = {}) {
-		return {
-			id: 'a1',
-			name: 'Worker',
-			task: '',
-			surface: 'pane-1',
-			startTime: 0,
-			sessionFile: 'worker.jsonl',
-			interactive: false,
-			statusState: createStatusState({ source: 'pi', startTimeMs: 0 }),
-			...overrides,
-		};
-	}
+type RunningSubagent = Parameters<typeof testApi.steerSubagent>[0];
 
-	function sendingTo(send: (surface: string, text: string) => void) {
-		return {
-			backend: {
-				kind: 'tmux',
-				sendCommand: async (surface: string, text: string) => send(surface, text),
+function sendingTo(send: (surface: string, text: string) => void): { backend: TerminalBackend } {
+	return {
+		backend: {
+			kind: 'tmux',
+			rootPane: 'root-pane',
+			async launchSubagentSurface() {
+				assert.fail('Unexpected launch');
 			},
-		};
-	}
+			async readScreen() {
+				assert.fail('Unexpected screen read');
+			},
+			async paneState() {
+				assert.fail('Unexpected pane state check');
+			},
+			async closeSurface() {
+				assert.fail('Unexpected pane close');
+			},
+			sendCommand: async (surface, text) => send(surface, text),
+		},
+	};
+}
 
+function makeRunning(overrides: Partial<RunningSubagent> = {}): RunningSubagent {
+	return {
+		...sendingTo(() => assert.fail('Unexpected steering command')),
+		windowId: 'window-1',
+		id: 'a1',
+		name: 'Worker',
+		task: '',
+		surface: 'pane-1',
+		startTime: 0,
+		sessionFile: 'worker.jsonl',
+		interactive: false,
+		statusState: createStatusState({ source: 'pi', startTimeMs: 0 }),
+		...overrides,
+	};
+}
+
+describe('subagent interruption', () => {
 	it('registers subagent_message and not the old interrupt/resume tools', () => {
-		const { api, registeredTools } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredTools } = createMockExtensionApi();
 		const names = registeredTools.map((tool) => tool.name);
 		assert.equal(names.includes('subagent_message'), true);
 		assert.equal(names.includes('subagent_interrupt'), false);
@@ -2371,8 +2438,7 @@ describe('subagent interruption', () => {
 	});
 
 	it('resolves a running subagent by exact name and reports ambiguity', () => {
-		const testApi = (subagentsModule as any).__test__;
-		const runningMap = testApi.runningSubagents as Map<string, any>;
+		const runningMap = testApi.runningSubagents;
 		runningMap.clear();
 
 		try {
@@ -2390,12 +2456,15 @@ describe('subagent interruption', () => {
 			);
 
 			const byName = testApi.resolveRunningByName('Scout');
+			assert.ok('running' in byName);
 			assert.equal(byName.running.id, 'c3');
 
 			const ambiguous = testApi.resolveRunningByName('Worker');
+			assert.ok('error' in ambiguous);
 			assert.match(ambiguous.error, /Ambiguous subagent name/);
 
 			const missing = testApi.resolveRunningByName('Ghost');
+			assert.ok('error' in missing);
 			assert.match(missing.error, /No running subagent named "Ghost"/);
 		} finally {
 			runningMap.clear();
@@ -2403,8 +2472,7 @@ describe('subagent interruption', () => {
 	});
 
 	it('uniqueRunningName suffixes defaulted names that collide with running subagents', () => {
-		const testApi = (subagentsModule as any).__test__;
-		const runningMap = testApi.runningSubagents as Map<string, any>;
+		const runningMap = testApi.runningSubagents;
 		runningMap.clear();
 
 		try {
@@ -2425,9 +2493,8 @@ describe('subagent interruption', () => {
 	});
 
 	it('uniqueRunningName also avoids names already taken in the persistent registry', () => {
-		const testApi = (subagentsModule as any).__test__;
-		const runningMap = testApi.runningSubagents as Map<string, any>;
-		const reserved = testApi.reservedNames as Set<string>;
+		const runningMap = testApi.runningSubagents;
+		const reserved = testApi.reservedNames;
 		runningMap.clear();
 		reserved.clear();
 
@@ -2447,9 +2514,8 @@ describe('subagent interruption', () => {
 	});
 
 	it('uniqueRunningName also avoids names reserved by in-flight parallel spawns', () => {
-		const testApi = (subagentsModule as any).__test__;
-		const runningMap = testApi.runningSubagents as Map<string, any>;
-		const reserved = testApi.reservedNames as Set<string>;
+		const runningMap = testApi.runningSubagents;
+		const reserved = testApi.reservedNames;
 		runningMap.clear();
 		reserved.clear();
 
@@ -2468,7 +2534,6 @@ describe('subagent interruption', () => {
 	});
 
 	it('steers a running subagent by typing into its pane (newlines flattened)', async () => {
-		const testApi = (subagentsModule as any).__test__;
 		let sentSurface = '';
 		let sentText = '';
 		const running = makeRunning(
@@ -2486,7 +2551,6 @@ describe('subagent interruption', () => {
 	});
 
 	it('returns an explicit error when steering delivery fails', async () => {
-		const testApi = (subagentsModule as any).__test__;
 		const running = makeRunning(
 			sendingTo(() => {
 				throw new Error('mux write failed');
@@ -2495,12 +2559,12 @@ describe('subagent interruption', () => {
 
 		const result = await testApi.steerSubagent(running, 'hi');
 
+		assert.ok('error' in result);
 		assert.match(result.error, /Failed to deliver message/);
 	});
 
 	it('delivers a steer message and forces local status waiting', async () => {
-		const testApi = (subagentsModule as any).__test__;
-		const runningMap = testApi.runningSubagents as Map<string, any>;
+		const runningMap = testApi.runningSubagents;
 		let sentSurface = '';
 		let sentText = '';
 		runningMap.clear();
@@ -2539,11 +2603,13 @@ describe('subagent interruption', () => {
 			assert.equal(sentSurface, 'pane-1');
 			assert.equal(sentText, 'keep going');
 			assert.equal(
-				result.content[0].text.includes('Message delivered to running subagent "Worker"'),
+				firstText(result).includes('Message delivered to running subagent "Worker"'),
 				true,
 			);
 			assert.deepEqual(result.details, { id: 'a1', name: 'Worker', status: 'steered' });
-			const snapshot = classifyStatus(runningMap.get('a1').statusState, 20_000);
+			const running = runningMap.get('a1');
+			assert.ok(running);
+			const snapshot = classifyStatus(running.statusState, 20_000);
 			assert.equal(snapshot.kind, 'waiting');
 			assert.equal(runningMap.has('a1'), true);
 		} finally {
@@ -2552,21 +2618,19 @@ describe('subagent interruption', () => {
 	});
 
 	it('requires a message when steering', async () => {
-		const testApi = (subagentsModule as any).__test__;
-		const runningMap = testApi.runningSubagents as Map<string, any>;
+		const runningMap = testApi.runningSubagents;
 		runningMap.clear();
 		try {
 			runningMap.set('a1', makeRunning());
 			const result = await testApi.handleSubagentSteer({ name: 'Worker', message: '  ' });
-			assert.match(result.content[0].text, /`message` is required/);
+			assert.match(firstText(result), /`message` is required/);
 		} finally {
 			runningMap.clear();
 		}
 	});
 
 	it('leaves status unchanged when steering delivery fails in the tool path', async () => {
-		const testApi = (subagentsModule as any).__test__;
-		const runningMap = testApi.runningSubagents as Map<string, any>;
+		const runningMap = testApi.runningSubagents;
 		runningMap.clear();
 
 		const activeState = observeStatus(
@@ -2599,15 +2663,16 @@ describe('subagent interruption', () => {
 				testApi.handleSubagentSteer({ name: 'Worker', message: 'go' }),
 			);
 
-			assert.match(result.content[0].text, /Failed to deliver message/);
-			assert.equal(classifyStatus(runningMap.get('a1').statusState, 20_000).kind, 'active');
+			assert.match(firstText(result), /Failed to deliver message/);
+			const running = runningMap.get('a1');
+			assert.ok(running);
+			assert.equal(classifyStatus(running.statusState, 20_000).kind, 'active');
 		} finally {
 			runningMap.clear();
 		}
 	});
 
 	it('formats exit code 130 as an ordinary failure', () => {
-		const testApi = (subagentsModule as any).__test__;
 		const presentation = testApi.resolveResultPresentation(
 			{
 				exitCode: 130,
@@ -2632,7 +2697,6 @@ describe('subagent interruption', () => {
 		// quickly. With the error sidecar plumbed through, the presentation
 		// must call out the failure, include the underlying error, and tell the
 		// orchestrator how to recover.
-		const testApi = (subagentsModule as any).__test__;
 		const presentation = testApi.resolveResultPresentation(
 			{
 				exitCode: 1,
@@ -2666,12 +2730,11 @@ describe('subagent status renderer', () => {
 			bold(text: string) {
 				return text;
 			},
-		};
+		} as Theme;
 	}
 
 	it('renders only capped lines plus overflow', () => {
-		const { api, registeredMessageRenderers } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredMessageRenderers } = createMockExtensionApi();
 
 		const rendererEntry = registeredMessageRenderers.find(
 			(entry) => entry.name === 'subagent_status',
@@ -2686,6 +2749,9 @@ describe('subagent status renderer', () => {
 		];
 		const rendered = rendererEntry.renderer(
 			{
+				role: 'custom',
+				display: true,
+				timestamp: 0,
 				customType: 'subagent_status',
 				content: 'Subagent status:\n• Worker running 5m, active (bash 2m).',
 				details: {
@@ -2696,6 +2762,7 @@ describe('subagent status renderer', () => {
 			{ expanded: true },
 			createTheme(),
 		);
+		assert.ok(rendered);
 		const output = rendered.render(80).join('\n');
 
 		assert.match(output, /Subagent status/);
@@ -2706,8 +2773,7 @@ describe('subagent status renderer', () => {
 	});
 
 	it('stays within narrow widths', () => {
-		const { api, registeredMessageRenderers } = createMockExtensionApi();
-		(subagentsModule as any).default(api);
+		const { registeredMessageRenderers } = createMockExtensionApi();
 
 		const rendererEntry = registeredMessageRenderers.find(
 			(entry) => entry.name === 'subagent_status',
@@ -2716,6 +2782,9 @@ describe('subagent status renderer', () => {
 
 		const rendered = rendererEntry.renderer(
 			{
+				role: 'custom',
+				display: true,
+				timestamp: 0,
 				customType: 'subagent_status',
 				content: 'Subagent status:\n• Worker running 5m, active (bash 2m).',
 				details: { lines: ['Worker running 5m, active (bash 2m).'], overflow: 0 },
@@ -2724,6 +2793,7 @@ describe('subagent status renderer', () => {
 			createTheme(),
 		);
 
+		assert.ok(rendered);
 		for (const width of [4, 5, 6]) {
 			for (const line of rendered.render(width)) {
 				assert.ok(
@@ -2737,7 +2807,6 @@ describe('subagent status renderer', () => {
 
 describe('subagent startup delay', () => {
 	it('defaults to 500ms when no env var is set', () => {
-		const testApi = (subagentsModule as any).__test__;
 		assert.ok(testApi, 'expected subagents test helpers to be exported');
 		assert.equal(typeof testApi.getShellReadyDelayMs, 'function');
 
@@ -2752,7 +2821,6 @@ describe('subagent startup delay', () => {
 	});
 
 	it('uses PI_SUBAGENT_SHELL_READY_DELAY_MS when it is set', () => {
-		const testApi = (subagentsModule as any).__test__;
 		assert.ok(testApi, 'expected subagents test helpers to be exported');
 		assert.equal(typeof testApi.getShellReadyDelayMs, 'function');
 
@@ -2768,7 +2836,6 @@ describe('subagent startup delay', () => {
 });
 describe('subagents widget rendering', () => {
 	it('keeps every rendered line within a very narrow width', () => {
-		const testApi = (subagentsModule as any).__test__;
 		assert.ok(testApi, 'expected subagents test helpers to be exported');
 		assert.equal(typeof testApi.renderSubagentWidgetLines, 'function');
 
@@ -2777,7 +2844,7 @@ describe('subagents widget rendering', () => {
 		try {
 			const lines = testApi.renderSubagentWidgetLines(
 				[
-					{
+					makeRunning({
 						id: 'a1',
 						name: 'A',
 						task: '',
@@ -2785,8 +2852,8 @@ describe('subagents widget rendering', () => {
 						startTime: 1_000_000 - 13_000,
 						sessionFile: 'sess1',
 						statusState: createStatusState({ source: 'pi', startTimeMs: 1_000_000 - 13_000 }),
-					},
-					{
+					}),
+					makeRunning({
 						id: 'a2',
 						name: 'B',
 						task: '',
@@ -2794,8 +2861,8 @@ describe('subagents widget rendering', () => {
 						startTime: 1_000_000 - 21_000,
 						sessionFile: 'sess2',
 						statusState: createStatusState({ source: 'pi', startTimeMs: 1_000_000 - 21_000 }),
-					},
-					{
+					}),
+					makeRunning({
 						id: 'a3',
 						name: 'C',
 						task: '',
@@ -2803,7 +2870,7 @@ describe('subagents widget rendering', () => {
 						startTime: 1_000_000 - 27_000,
 						sessionFile: 'sess3',
 						statusState: createStatusState({ source: 'pi', startTimeMs: 1_000_000 - 27_000 }),
-					},
+					}),
 				],
 				16,
 			);
@@ -2818,7 +2885,6 @@ describe('subagents widget rendering', () => {
 	});
 
 	it('truncates the right-hand status instead of overflowing when it alone is too wide', () => {
-		const testApi = (subagentsModule as any).__test__;
 		assert.ok(testApi, 'expected subagents test helpers to be exported');
 		assert.equal(typeof testApi.borderLine, 'function');
 
@@ -2827,7 +2893,6 @@ describe('subagents widget rendering', () => {
 	});
 
 	it('handles ultra-narrow widths without exceeding the width contract', () => {
-		const testApi = (subagentsModule as any).__test__;
 		assert.ok(testApi, 'expected subagents test helpers to be exported');
 		assert.equal(typeof testApi.renderSubagentWidgetLines, 'function');
 
@@ -2836,7 +2901,7 @@ describe('subagents widget rendering', () => {
 			const startTime = Date.now() - 5_000;
 			const lines = testApi.renderSubagentWidgetLines(
 				[
-					{
+					makeRunning({
 						id: 'a1',
 						name: 'A',
 						task: '',
@@ -2844,7 +2909,7 @@ describe('subagents widget rendering', () => {
 						startTime,
 						sessionFile: 'sess1',
 						statusState: createStatusState({ source: 'pi', startTimeMs: startTime }),
-					},
+					}),
 				],
 				width,
 			);
@@ -2860,8 +2925,6 @@ describe('subagents widget rendering', () => {
 });
 
 describe('subagent display helpers', () => {
-	const testApi = (subagentsModule as any).__test__;
-
 	describe('formatTokens', () => {
 		it('renders raw counts below 1k, 1 decimal below 10k, rounded k above', () => {
 			assert.equal(testApi.formatTokens(850), '850');
@@ -2924,7 +2987,8 @@ describe('subagent display helpers', () => {
 
 	describe('widgetIcon', () => {
 		it('maps active/running to a glyph and waiting/starting to another', () => {
-			const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '');
+			const ansi = new RegExp(String.fromCharCode(27) + '\\[[0-9;]*m', 'g');
+			const strip = (text: string) => text.replace(ansi, '');
 			assert.equal(strip(testApi.widgetIcon('active')), '⟳');
 			assert.equal(strip(testApi.widgetIcon('running')), '⟳');
 			assert.equal(strip(testApi.widgetIcon('stalled')), '⟳');
@@ -3168,7 +3232,11 @@ describe('pollForExit', () => {
 			'%9',
 			signal,
 			{ interval: 1 },
-			tmuxDeps(() => states[i++]),
+			tmuxDeps(() => {
+				const state = states[i++];
+				assert.ok(state);
+				return state;
+			}),
 		);
 		assert.equal(result.reason, 'pane-gone');
 		assert.equal(i, states.length);
@@ -3328,31 +3396,26 @@ describe('read-only git tool', () => {
 		try {
 			execFileSync('git', ['init', '-q'], { cwd: dir });
 			writeFileSync(join(dir, 'a b.txt'), 'x\n');
-			let tool: any;
-			gitReadonlyExtension({
-				registerTool: (t: any) => {
-					tool = t;
-				},
-			} as any);
+			const {
+				registeredTools: [tool],
+			} = createMockExtensionApi(gitReadonlyExtension);
+			assert.ok(tool);
 			assert.equal(tool.name, 'git');
+			const ctx = createMockContext({ cwd: dir });
 			const result = await tool.execute(
 				'id',
 				{ args: ['status', '--porcelain'] },
 				undefined,
 				undefined,
-				{ cwd: dir },
+				ctx,
 			);
-			assert.match(result.content[0].text, /\?\? "?a b\.txt"?/);
+			assert.match(firstText(result), /\?\? "?a b\.txt"?/);
 			await assert.rejects(
-				tool.execute('id', { args: ['commit', '-m', '$(touch pwned)'] }, undefined, undefined, {
-					cwd: dir,
-				}),
+				tool.execute('id', { args: ['commit', '-m', '$(touch pwned)'] }, undefined, undefined, ctx),
 				/Blocked by read-only git tool/,
 			);
 			await assert.rejects(
-				tool.execute('id', { args: ['show', 'does-not-exist'] }, undefined, undefined, {
-					cwd: dir,
-				}),
+				tool.execute('id', { args: ['show', 'does-not-exist'] }, undefined, undefined, ctx),
 				/git exited with code 128/,
 			);
 		} finally {

@@ -8,6 +8,7 @@
  * - Poll for file creation and screen output
  * - Clean up panes and temp files after tests
  */
+import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
 	mkdtempSync,
@@ -51,8 +52,26 @@ export const rexAvailable =
 	spawnSync('rex', ['whoami', '--autostart=false', '--json']).status === 0;
 
 /** Run a Rex CLI command and parse its JSON output. */
-export const rexJson = (...args: string[]) =>
-	JSON.parse(execFileSync('rex', [...args, '--json'], { encoding: 'utf8' }));
+export function rexJson(
+	command: 'new',
+	name: string,
+): {
+	session_id: string;
+	initial_windows: { window_id: string; block_ids: string[] }[];
+};
+export function rexJson(
+	command: 'window',
+	action: 'ls',
+	flag: '-s',
+	session: string,
+): {
+	active_window_id: string;
+	windows: { focused_block_id: string }[];
+};
+export function rexJson(command: 'split', ...args: string[]): { block_ids: string[] };
+export function rexJson(...args: string[]): unknown {
+	return JSON.parse(execFileSync('rex', [...args, '--json'], { encoding: 'utf8' }));
+}
 
 // Re-export tmux primitives for tests
 export {
@@ -311,7 +330,10 @@ export async function waitForPiExit(
 ): Promise<number> {
 	const screen = await waitForScreen(surface, /__TEST_DONE_(\d+)__/, timeout);
 	const match = screen.match(/__TEST_DONE_(\d+)__/);
-	return match ? parseInt(match[1], 10) : -1;
+	if (!match) return -1;
+	const [, code] = match;
+	assert.ok(code);
+	return parseInt(code, 10);
 }
 
 // ── Utilities ──

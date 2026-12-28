@@ -38,8 +38,9 @@ function getForkContentLines(parentSessionFile: string): string[] {
 
 	let truncateAt = lines.length;
 	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i]!;
 		try {
-			const entry = JSON.parse(lines[i]);
+			const entry = JSON.parse(line);
 			if (entry.type === 'message' && entry.message?.role === 'user') {
 				truncateAt = i;
 				break;
@@ -221,8 +222,8 @@ function readEntries(sessionFile: string): SessionEntry[] {
  * Return the id of the last entry in the session file (current branch point / leaf).
  */
 export function getLeafId(sessionFile: string): string | null {
-	const entries = readEntries(sessionFile);
-	return entries.length > 0 ? entries[entries.length - 1].id : null;
+	const leaf = readEntries(sessionFile).at(-1);
+	return leaf === undefined ? null : leaf.id;
 }
 
 /**
@@ -469,7 +470,7 @@ export function getNewEntries(sessionFile: string, afterLine: number): SessionEn
  */
 export function findLastAssistantMessage(entries: SessionEntry[]): string | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
+		const entry = entries[i]!;
 		if (entry.type !== 'message') continue;
 		const msg = entry as MessageEntry;
 		if (msg.message.role !== 'assistant') continue;

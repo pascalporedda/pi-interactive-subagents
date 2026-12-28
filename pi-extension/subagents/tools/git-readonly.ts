@@ -175,8 +175,9 @@ function checkRemote(args: string[]): string | null {
 /** Returns an error message when the argv is not a permitted read-only git invocation. */
 export function validateGitArgs(args: string[]): string | null {
 	let i = 0;
-	while (i < args.length && args[i].startsWith('-')) {
-		const flag = args[i];
+	while (i < args.length) {
+		const flag = args[i]!;
+		if (!flag.startsWith('-')) break;
 		if (flag === '-C') {
 			if (args[i + 1] === undefined) return '-C requires a directory';
 			i += 2;

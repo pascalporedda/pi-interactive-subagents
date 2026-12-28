@@ -50,13 +50,17 @@ interface RexTab {
 export function parseWindows(raw: string, root: string): { session: string; tabs: RexTab[] } {
 	const data = JSON.parse(raw);
 	const session = id(data.session_id, 'session');
-	const tabs = list(data.windows).map((window) => ({
-		id: id(window.window_id, 'window'),
-		label: String(window.label ?? ''),
-		panes: list(window.layers).flatMap((layer) =>
-			list(layer.blocks).map((block) => id(block.block_id, 'block')),
-		),
-	}));
+	const tabs = list(data.windows).map((window) => {
+		const { label } = window;
+		if (label != null && typeof label !== 'string') throw new Error('Invalid Rex window label');
+		return {
+			id: id(window.window_id, 'window'),
+			label: label ?? '',
+			panes: list(window.layers).flatMap((layer) =>
+				list(layer.blocks).map((block) => id(block.block_id, 'block')),
+			),
+		};
+	});
 	if (!tabs.some((tab) => tab.panes.includes(root)))
 		throw new Error('Rex root pane is no longer available');
 	return { session, tabs };
@@ -102,10 +106,10 @@ export function createRexBackend(artifactDir: string, run = rex): TerminalBacken
 				const previous = await readPool(poolPath);
 				const pool: Record<string, string[]> = {};
 				const available: RexTab[] = [];
-				for (const tabId of Object.keys(previous)) {
+				for (const [tabId, previousPanes] of Object.entries(previous)) {
 					const tab = snapshot.tabs.find((t) => t.id === tabId);
 					if (!tab) continue;
-					const owned = tab.panes.filter((pane) => previous[tabId].includes(pane));
+					const owned = tab.panes.filter((pane) => previousPanes.includes(pane));
 					if (!owned.length) continue;
 					pool[tabId] = owned;
 					if (owned.length === tab.panes.length) available.push(tab);
@@ -115,14 +119,13 @@ export function createRexBackend(artifactDir: string, run = rex): TerminalBacken
 				const windowName = tab?.label ?? nextOverflowWindowName(snapshot.tabs.map((t) => t.label));
 				// Split the first pair side by side, then split each column below.
 				const count = tab?.panes.length ?? 0;
-				const command = tab
-					? [
-							'split',
-							'-b',
-							tab.panes[(count - 1) % 2],
-							count === 1 ? '--split=right' : '--split=below',
-						]
-					: ['window', 'new', windowName];
+				const splitPane = tab?.panes[(count - 1) % 2];
+				if (tab && splitPane === undefined)
+					throw new Error(`Rex tab ${tab.id} has no split target`);
+				const command =
+					splitPane === undefined
+						? ['window', 'new', windowName]
+						: ['split', '-b', splitPane, count === 1 ? '--split=right' : '--split=below'];
 				// Rex starts the script with the pane. Keep the final screen until the watcher reads it.
 				const response = JSON.parse(
 					await run(

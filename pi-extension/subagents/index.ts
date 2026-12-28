@@ -1,4 +1,8 @@
-import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
+import type {
+	AgentToolResult,
+	ExtensionAPI,
+	ExtensionContext,
+} from '@mariozechner/pi-coding-agent';
 import { keyHint } from '@mariozechner/pi-coding-agent';
 import { Type, type Static } from '@sinclair/typebox';
 import { Box, Text, truncateToWidth, visibleWidth } from '@mariozechner/pi-tui';
@@ -66,24 +70,32 @@ const WIDGET_INTERVAL_KEY = Symbol.for('pi-subagents/widget-interval');
 const STATUS_INTERVAL_KEY = Symbol.for('pi-subagents/status-interval');
 const POLL_ABORT_KEY = Symbol.for('pi-subagents/poll-abort-controller');
 
+const moduleStore = globalThis as typeof globalThis & {
+	[WIDGET_INTERVAL_KEY]?: ReturnType<typeof setInterval> | null;
+	[STATUS_INTERVAL_KEY]?: ReturnType<typeof setInterval> | null;
+	[POLL_ABORT_KEY]?: AbortController;
+	[RUNNING_CHILDREN_COUNT_KEY]?: () => number;
+	__pi_interactive_subagents?: { registerToolExtension: typeof registerToolExtension };
+};
+
 {
-	const prevInterval = (globalThis as any)[WIDGET_INTERVAL_KEY];
+	const prevInterval = moduleStore[WIDGET_INTERVAL_KEY];
 	if (prevInterval) {
 		clearInterval(prevInterval);
-		(globalThis as any)[WIDGET_INTERVAL_KEY] = null;
+		moduleStore[WIDGET_INTERVAL_KEY] = null;
 	}
-	const prevStatusInterval = (globalThis as any)[STATUS_INTERVAL_KEY];
+	const prevStatusInterval = moduleStore[STATUS_INTERVAL_KEY];
 	if (prevStatusInterval) {
 		clearInterval(prevStatusInterval);
-		(globalThis as any)[STATUS_INTERVAL_KEY] = null;
+		moduleStore[STATUS_INTERVAL_KEY] = null;
 	}
-	const prevAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
+	const prevAbort = moduleStore[POLL_ABORT_KEY];
 	if (prevAbort) prevAbort.abort();
-	(globalThis as any)[POLL_ABORT_KEY] = new AbortController();
+	moduleStore[POLL_ABORT_KEY] = new AbortController();
 }
 
 function getModuleAbortSignal(): AbortSignal {
-	return ((globalThis as any)[POLL_ABORT_KEY] as AbortController).signal;
+	return moduleStore[POLL_ABORT_KEY]!.signal;
 }
 
 const SubagentParams = Type.Object({
@@ -110,6 +122,59 @@ const SubagentParams = Type.Object({
 });
 
 type SubagentSessionMode = 'standalone' | 'lineage-only' | 'fork';
+
+const SubagentMessageParams = Type.Object({
+	name: Type.String({
+		description:
+			'Exact display name of the subagent. Steers it if it is still running; resumes its session if it has finished.',
+	}),
+	message: Type.String({
+		description:
+			'The message to deliver: a follow-up instruction for a running subagent, or the next task for a resumed session.',
+	}),
+});
+
+interface SubagentToolDetails {
+	id?: string;
+	name?: string;
+	task?: string;
+	agent?: string;
+	sessionId?: string;
+	sessionFile?: string;
+	launchScriptFile?: string;
+	status?: 'started' | 'steered';
+	error?: string;
+}
+
+interface SubagentResultDetails {
+	name: string;
+	task?: string;
+	agent?: string;
+	exitCode?: number;
+	elapsed?: number;
+	sessionFile?: string;
+	sessionId?: string;
+	errorMessage?: string;
+	claudeSessionId?: string;
+	stats?: SessionStats;
+	error?: string;
+}
+
+interface SubagentStatusDetails {
+	lines: string[];
+	overflow: number;
+}
+
+interface SubagentQuestionDetails {
+	name: string;
+	agent?: string;
+	question: string;
+	sessionId?: string;
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
 
 interface AgentDefaults {
 	model?: string;
@@ -218,7 +283,7 @@ export function registerToolExtension(name: string, extensionPath: string): void
 // Expose registration on a process-global so project-local extensions loaded
 // via jiti (separate module instances) can reach this shared map. Set at module
 // load so it's available before any `session_start` listener runs.
-(globalThis as any).__pi_interactive_subagents = {
+moduleStore.__pi_interactive_subagents = {
 	registerToolExtension,
 };
 
@@ -288,7 +353,7 @@ function getBundledSkillPaths(skills: string[]): string[] | undefined {
 
 function getFrontmatterValue(frontmatter: string, key: string): string | undefined {
 	const match = frontmatter.match(new RegExp(`^${key}:\\s*(.+)$`, 'm'));
-	return match ? match[1].trim() : undefined;
+	return match ? match[1]!.trim() : undefined;
 }
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
@@ -316,7 +381,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
 	const match = content.match(/^---\n([\s\S]*?)\n---/);
 	if (!match) return null;
 
-	const frontmatter = match[1];
+	const frontmatter = match[1]!;
 	const body = content.replace(/^---\n[\s\S]*?\n---\n*/, '').trim();
 	const systemPromptMode = getFrontmatterValue(frontmatter, 'system-prompt');
 
@@ -513,7 +578,6 @@ function formatUsageSegments(stats: SessionStats): string[] {
 }
 
 /** ANSI colors for widget status icons (raw, since the widget bypasses theme). */
-const ICON_GREEN = '\x1b[38;2;126;186;103m';
 const ICON_YELLOW = '\x1b[38;2;214;181;94m';
 const ICON_RED = '\x1b[38;2;224;108;117m';
 const ICON_DIM = '\x1b[38;2;128;128;128m';
@@ -677,7 +741,7 @@ const runningSubagents = new Map<string, RunningSubagent>();
 // report back. Expose a live count through a process-global symbol that both
 // modules share. (subagent-done.ts reads it; if absent it assumes zero.)
 const RUNNING_CHILDREN_COUNT_KEY = Symbol.for('pi-subagents/running-children-count');
-(globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () => runningSubagents.size;
+moduleStore[RUNNING_CHILDREN_COUNT_KEY] = () => runningSubagents.size;
 
 // ── Widget management ──
 
@@ -793,14 +857,14 @@ function updateWidget() {
 		if (widgetInterval) {
 			clearInterval(widgetInterval);
 			widgetInterval = null;
-			(globalThis as any)[WIDGET_INTERVAL_KEY] = null;
+			moduleStore[WIDGET_INTERVAL_KEY] = null;
 		}
 		return;
 	}
 
 	latestCtx.ui.setWidget(
 		'subagent-status',
-		(_tui: any, _theme: any) => {
+		() => {
 			return {
 				invalidate() {},
 				render(width: number) {
@@ -1048,7 +1112,7 @@ function resolveRunningByName(name: string): { running: RunningSubagent } | { er
 	const matches = Array.from(runningSubagents.values()).filter(
 		(running) => running.name === requestedName,
 	);
-	if (matches.length === 1) return { running: matches[0] };
+	if (matches.length === 1) return { running: matches[0]! };
 	if (matches.length === 0) {
 		const names = Array.from(runningSubagents.values()).map((r) => r.name);
 		const hint = names.length
@@ -1074,16 +1138,19 @@ async function steerSubagent(
 	try {
 		await running.backend.sendCommand(running.surface, flattened);
 		return { ok: true };
-	} catch (error: any) {
+	} catch (error) {
 		return {
 			error:
 				`Failed to deliver message to subagent "${running.name}" via ${running.backend.kind}: ` +
-				`${error?.message ?? String(error)}`,
+				`${errorText(error)}`,
 		};
 	}
 }
 
-async function handleSubagentSteer(params: { name?: string; message?: string }) {
+async function handleSubagentSteer(params: {
+	name?: string;
+	message?: string;
+}): Promise<AgentToolResult<SubagentToolDetails>> {
 	const message = params.message?.trim();
 	if (!message) {
 		const err = '`message` is required to steer a running subagent.';
@@ -1134,7 +1201,7 @@ function startStatusRefresh(pi: ExtensionAPI) {
 			if (statusInterval) {
 				clearInterval(statusInterval);
 				statusInterval = null;
-				(globalThis as any)[STATUS_INTERVAL_KEY] = null;
+				moduleStore[STATUS_INTERVAL_KEY] = null;
 			}
 			return;
 		}
@@ -1176,7 +1243,7 @@ function startStatusRefresh(pi: ExtensionAPI) {
 		}
 	}, 1000);
 
-	(globalThis as any)[STATUS_INTERVAL_KEY] = statusInterval;
+	moduleStore[STATUS_INTERVAL_KEY] = statusInterval;
 }
 
 // Resuming a finished session is always autonomous: the relaunched agent runs
@@ -1224,7 +1291,7 @@ function startWidgetRefresh() {
 	widgetInterval = setInterval(() => {
 		updateWidget();
 	}, 1000);
-	(globalThis as any)[WIDGET_INTERVAL_KEY] = widgetInterval;
+	moduleStore[WIDGET_INTERVAL_KEY] = widgetInterval;
 }
 
 /** File-name-safe slug of a subagent name; `fallback` when nothing usable remains. */
@@ -1629,7 +1696,7 @@ function copyClaudeSession(sentinelFile: string): string | null {
  */
 function deliverPendingQuestion(running: RunningSubagent): void {
 	const askFile = `${running.sessionFile}.ask`;
-	let payload: any = null;
+	let payload: unknown = null;
 	try {
 		if (!existsSync(askFile)) return;
 		payload = JSON.parse(readFileSync(askFile, 'utf-8'));
@@ -1639,7 +1706,15 @@ function deliverPendingQuestion(running: RunningSubagent): void {
 	try {
 		unlinkSync(askFile);
 	} catch {}
-	if (!payload?.question) return;
+	if (
+		typeof payload !== 'object' ||
+		payload === null ||
+		!('question' in payload) ||
+		typeof payload.question !== 'string' ||
+		!payload.question
+	)
+		return;
+	const question = payload.question;
 
 	const name = running.name; // unique per session (deduped at spawn) — targets the reply
 	const sessionId = existsSync(running.sessionFile) ? getSessionId(running.sessionFile) : null;
@@ -1649,12 +1724,12 @@ function deliverPendingQuestion(running: RunningSubagent): void {
 	latestPi?.sendMessage(
 		{
 			customType: 'subagent_question',
-			content: `Sub-agent "${name}" asks (${formatElapsed(elapsed)}):\n\n${payload.question}${replyHint}`,
+			content: `Sub-agent "${name}" asks (${formatElapsed(elapsed)}):\n\n${question}${replyHint}`,
 			display: true,
 			details: {
 				name,
 				agent: running.agent,
-				question: payload.question,
+				question,
 				...(sessionId ? { sessionId } : {}),
 			},
 		},
@@ -1803,7 +1878,7 @@ async function watchSubagent(
 			...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
 			...(stats ? { stats } : {}),
 		};
-	} catch (err: any) {
+	} catch (err) {
 		await safeCloseSurface(running);
 		runningSubagents.delete(running.id);
 
@@ -1821,10 +1896,10 @@ async function watchSubagent(
 		return {
 			name,
 			task,
-			summary: `Subagent error: ${err?.message ?? String(err)}`,
+			summary: `Subagent error: ${errorText(err)}`,
 			exitCode: 1,
 			elapsed: Math.floor((Date.now() - startTime) / 1000),
-			error: err?.message ?? String(err),
+			error: errorText(err),
 		};
 	}
 }
@@ -1840,9 +1915,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// aborts the shared module poll-abort controller; install a fresh one so
 		// subagents spawned in this session aren't watched against a dead signal.
 		// See https://github.com/HazAT/pi-interactive-subagents/issues/5
-		const prevAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
+		const prevAbort = moduleStore[POLL_ABORT_KEY];
 		if (!prevAbort || prevAbort.signal.aborted) {
-			(globalThis as any)[POLL_ABORT_KEY] = new AbortController();
+			moduleStore[POLL_ABORT_KEY] = new AbortController();
 		}
 	});
 
@@ -1851,16 +1926,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		if (widgetInterval) {
 			clearInterval(widgetInterval);
 			widgetInterval = null;
-			(globalThis as any)[WIDGET_INTERVAL_KEY] = null;
+			moduleStore[WIDGET_INTERVAL_KEY] = null;
 		}
 		if (statusInterval) {
 			clearInterval(statusInterval);
 			statusInterval = null;
-			(globalThis as any)[STATUS_INTERVAL_KEY] = null;
+			moduleStore[STATUS_INTERVAL_KEY] = null;
 		}
-		const moduleAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
+		const moduleAbort = moduleStore[POLL_ABORT_KEY];
 		if (moduleAbort) moduleAbort.abort();
-		for (const [_id, agent] of runningSubagents) {
+		for (const agent of runningSubagents.values()) {
 			agent.abortController?.abort();
 		}
 		runningSubagents.clear();
@@ -1872,7 +1947,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	// + explicit -e). See launchSubagent().
 
 	// ── subagent tool ──
-	pi.registerTool({
+	pi.registerTool<typeof SubagentParams, SubagentToolDetails>({
 		name: 'subagent',
 		label: 'Subagent',
 		description:
@@ -2113,7 +2188,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		},
 
 		renderResult(result, _opts, theme) {
-			const details = result.details as any;
+			const details = result.details;
 			const name = details?.name ?? '(unnamed)';
 
 			// "Started" result — tool returned immediately
@@ -2172,12 +2247,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		},
 
 		renderResult(result, _opts, theme) {
-			const details = result.details as any;
+			const details = result.details;
 			const agents = details?.agents ?? [];
 			if (agents.length === 0) {
 				return new Text(theme.fg('dim', 'No subagent definitions found.'), 0, 0);
 			}
-			const lines = agents.map((a: any) => {
+			const lines = agents.map((a) => {
 				const badge = a.source === 'project' ? theme.fg('accent', ' (project)') : '';
 				const desc = a.description ? theme.fg('dim', ` — ${a.description}`) : '';
 				const model = a.model ? theme.fg('dim', ` [${a.model}]`) : '';
@@ -2188,7 +2263,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	});
 
 	// ── subagent_message tool ──
-	pi.registerTool({
+	pi.registerTool<typeof SubagentMessageParams, SubagentToolDetails>({
 		name: 'subagent_message',
 		label: 'Message Subagent',
 		description:
@@ -2204,16 +2279,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			'Message a subagent by name: steers it if running, resumes it if finished (same name either way). ' +
 			'`name` and `message` are required. Steering returns immediately; resuming delivers its result later as a steer message. ' +
 			'Do not poll or fabricate results.',
-		parameters: Type.Object({
-			name: Type.String({
-				description:
-					'Exact display name of the subagent. Steers it if it is still running; resumes its session if it has finished.',
-			}),
-			message: Type.String({
-				description:
-					'The message to deliver: a follow-up instruction for a running subagent, or the next task for a resumed session.',
-			}),
-		}),
+		parameters: SubagentMessageParams,
 
 		renderCall(args, theme) {
 			const target = args.name ?? '(unknown)';
@@ -2225,7 +2291,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		},
 
 		renderResult(result, _opts, theme) {
-			const details = result.details as any;
+			const details = result.details;
 
 			if (details?.status === 'steered') {
 				return new Text(
@@ -2305,7 +2371,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			// mutating the same .jsonl corrupts it. Steer it by name instead.
 			for (const r of runningSubagents.values()) {
 				if (resolve(r.sessionFile) === resolve(sessionPath)) {
-					const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
 					return handleSubagentSteer({ name: r.name, message: params.message });
 				}
 			}
@@ -2520,193 +2585,202 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			}
 
 			const taskText = task || `You are the ${agentName} agent. Wait for instructions.`;
-			const displayName = agentName[0].toUpperCase() + agentName.slice(1);
+			const displayName = agentName[0]!.toUpperCase() + agentName.slice(1);
 			const toolCall = `Use subagent with agent: "${agentName}", name: "${displayName}", task: ${JSON.stringify(taskText)}`;
 			pi.sendUserMessage(toolCall);
 		},
 	});
 
 	// ── subagent_result message renderer ──
-	pi.registerMessageRenderer('subagent_result', (message, options, theme) => {
-		const details = message.details as any;
-		if (!details) return undefined;
+	pi.registerMessageRenderer<SubagentResultDetails>(
+		'subagent_result',
+		(message, options, theme) => {
+			const details = message.details;
+			if (!details) return undefined;
 
-		return {
-			invalidate() {},
-			render(width: number): string[] {
-				const name = details.name ?? 'subagent';
-				const exitCode = details.exitCode ?? 0;
-				const errorMessage = typeof details.errorMessage === 'string' ? details.errorMessage : '';
-				const failed = exitCode !== 0 || !!errorMessage;
-				const elapsed = details.elapsed != null ? formatElapsed(details.elapsed) : '?';
-				const bgFn = failed
-					? (text: string) => theme.bg('toolErrorBg', text)
-					: (text: string) => theme.bg('toolSuccessBg', text);
-				const stats = (details.stats ?? null) as SessionStats | null;
-				const icon = failed ? theme.fg('error', '✗') : theme.fg('success', '✓');
-				const agentTag = details.agent ? theme.fg('dim', ` (${details.agent})`) : '';
-				const modelTag = stats?.model ? theme.fg('dim', ` (${stats.model})`) : '';
-				const titleSegment = `${icon} ${theme.fg('toolTitle', theme.bold(name))}${agentTag}${modelTag} ${theme.fg('dim', '—')} `;
+			return {
+				invalidate() {},
+				render(width: number): string[] {
+					const name = details.name ?? 'subagent';
+					const exitCode = details.exitCode ?? 0;
+					const errorMessage = typeof details.errorMessage === 'string' ? details.errorMessage : '';
+					const failed = exitCode !== 0 || !!errorMessage;
+					const elapsed = details.elapsed != null ? formatElapsed(details.elapsed) : '?';
+					const bgFn = failed
+						? (text: string) => theme.bg('toolErrorBg', text)
+						: (text: string) => theme.bg('toolSuccessBg', text);
+					const stats = details.stats ?? null;
+					const icon = failed ? theme.fg('error', '✗') : theme.fg('success', '✓');
+					const agentTag = details.agent ? theme.fg('dim', ` (${details.agent})`) : '';
+					const modelTag = stats?.model ? theme.fg('dim', ` (${stats.model})`) : '';
+					const titleSegment = `${icon} ${theme.fg('toolTitle', theme.bold(name))}${agentTag}${modelTag} ${theme.fg('dim', '—')} `;
 
-				// Success: icon already conveys "completed", so show "N tools · duration"
-				// like the in-process extension. Failure: surface the failure reason.
-				let header: string;
-				if (failed) {
-					const reason = errorMessage
-						? 'failed (provider/agent error)'
-						: `failed (exit ${exitCode})`;
-					header = `${titleSegment}${theme.fg('error', reason)} ${theme.fg('dim', `· ${elapsed}`)}`;
-				} else {
-					const toolPart = stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;
-					header = `${titleSegment}${theme.fg('dim', toolPart)}`;
-				}
-
-				// Usage line: ↑in ↓out R… W… $cost · context-gauge (color-coded by %).
-				let usageLine: string | null = null;
-				if (stats) {
-					const segs = formatUsageSegments(stats).map((s) => theme.fg('dim', s));
-					if (stats.contextTokens > 0) {
-						const window = contextWindowFor(stats.model);
-						const ctxStr = formatContextUsage(stats.contextTokens, window);
-						const pct = window ? (stats.contextTokens / window) * 100 : 0;
-						const coloredCtx =
-							pct > 90
-								? theme.fg('error', ctxStr)
-								: pct > 70
-									? theme.fg('warning', ctxStr)
-									: theme.fg('dim', ctxStr);
-						segs.push(coloredCtx);
+					// Success: icon already conveys "completed", so show "N tools · duration"
+					// like the in-process extension. Failure: surface the failure reason.
+					let header: string;
+					if (failed) {
+						const reason = errorMessage
+							? 'failed (provider/agent error)'
+							: `failed (exit ${exitCode})`;
+						header = `${titleSegment}${theme.fg('error', reason)} ${theme.fg('dim', `· ${elapsed}`)}`;
+					} else {
+						const toolPart = stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;
+						header = `${titleSegment}${theme.fg('dim', toolPart)}`;
 					}
-					if (segs.length > 0) usageLine = segs.join(theme.fg('dim', ' '));
-				}
 
-				const rawContent = typeof message.content === 'string' ? message.content : '';
-
-				// Clean summary (remove follow-up ref and leading label for display)
-				const summary = rawContent
-					.replace(/\n\nFollow up with subagent_message[\s\S]+$/, '')
-					.replace(`Sub-agent "${name}" completed (${elapsed}).\n\n`, '')
-					.replace(`Sub-agent "${name}" failed (exit code ${exitCode}).\n\n`, '')
-					.replace(
-						new RegExp(
-							`^Sub-agent "${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" failed after ${elapsed} \\(provider/agent error — auto-retry exhausted\\)\\.\\n\\n`,
-						),
-						'',
-					);
-
-				// Build content for the box
-				const contentLines = [header];
-				if (usageLine) contentLines.push(usageLine);
-
-				if (options.expanded) {
-					// Full view: complete summary + session info
-					if (summary) {
-						for (const line of summary.split('\n')) {
-							contentLines.push(line.slice(0, width - 6));
+					// Usage line: ↑in ↓out R… W… $cost · context-gauge (color-coded by %).
+					let usageLine: string | null = null;
+					if (stats) {
+						const segs = formatUsageSegments(stats).map((s) => theme.fg('dim', s));
+						if (stats.contextTokens > 0) {
+							const window = contextWindowFor(stats.model);
+							const ctxStr = formatContextUsage(stats.contextTokens, window);
+							const pct = window ? (stats.contextTokens / window) * 100 : 0;
+							const coloredCtx =
+								pct > 90
+									? theme.fg('error', ctxStr)
+									: pct > 70
+										? theme.fg('warning', ctxStr)
+										: theme.fg('dim', ctxStr);
+							segs.push(coloredCtx);
 						}
+						if (segs.length > 0) usageLine = segs.join(theme.fg('dim', ' '));
 					}
-					if (details.name || details.sessionFile) {
-						contentLines.push('');
-						if (details.name) {
-							contentLines.push(
-								theme.fg(
-									'dim',
-									`Follow up:  subagent_message({ name: "${details.name}", message: "…" })`,
-								),
-							);
-						}
-						if (details.sessionFile) {
-							contentLines.push(theme.fg('muted', `Session file: ${details.sessionFile}`));
-						}
-					}
-				} else {
-					// Collapsed: preview + expand hint
-					if (summary) {
-						const previewLines = summary.split('\n').slice(0, 5);
-						for (const line of previewLines) {
-							contentLines.push(theme.fg('dim', line.slice(0, width - 6)));
-						}
-						const totalLines = summary.split('\n').length;
-						if (totalLines > 5) {
-							contentLines.push(theme.fg('muted', `… ${totalLines - 5} more lines`));
-						}
-					}
-					contentLines.push(theme.fg('muted', keyHint('app.tools.expand', 'to expand')));
-				}
 
-				// Render via Box for background + padding, with blank line above for separation
-				const box = new Box(1, 1, bgFn);
-				box.addChild(new Text(contentLines.join('\n'), 0, 0));
-				return ['', ...box.render(width)];
-			},
-		};
-	});
+					const rawContent = typeof message.content === 'string' ? message.content : '';
+
+					// Clean summary (remove follow-up ref and leading label for display)
+					const summary = rawContent
+						.replace(/\n\nFollow up with subagent_message[\s\S]+$/, '')
+						.replace(`Sub-agent "${name}" completed (${elapsed}).\n\n`, '')
+						.replace(`Sub-agent "${name}" failed (exit code ${exitCode}).\n\n`, '')
+						.replace(
+							new RegExp(
+								`^Sub-agent "${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" failed after ${elapsed} \\(provider/agent error — auto-retry exhausted\\)\\.\\n\\n`,
+							),
+							'',
+						);
+
+					// Build content for the box
+					const contentLines = [header];
+					if (usageLine) contentLines.push(usageLine);
+
+					if (options.expanded) {
+						// Full view: complete summary + session info
+						if (summary) {
+							for (const line of summary.split('\n')) {
+								contentLines.push(line.slice(0, width - 6));
+							}
+						}
+						if (details.name || details.sessionFile) {
+							contentLines.push('');
+							if (details.name) {
+								contentLines.push(
+									theme.fg(
+										'dim',
+										`Follow up:  subagent_message({ name: "${details.name}", message: "…" })`,
+									),
+								);
+							}
+							if (details.sessionFile) {
+								contentLines.push(theme.fg('muted', `Session file: ${details.sessionFile}`));
+							}
+						}
+					} else {
+						// Collapsed: preview + expand hint
+						if (summary) {
+							const previewLines = summary.split('\n').slice(0, 5);
+							for (const line of previewLines) {
+								contentLines.push(theme.fg('dim', line.slice(0, width - 6)));
+							}
+							const totalLines = summary.split('\n').length;
+							if (totalLines > 5) {
+								contentLines.push(theme.fg('muted', `… ${totalLines - 5} more lines`));
+							}
+						}
+						contentLines.push(theme.fg('muted', keyHint('app.tools.expand', 'to expand')));
+					}
+
+					// Render via Box for background + padding, with blank line above for separation
+					const box = new Box(1, 1, bgFn);
+					box.addChild(new Text(contentLines.join('\n'), 0, 0));
+					return ['', ...box.render(width)];
+				},
+			};
+		},
+	);
 
 	// ── subagent_status message renderer ──
-	pi.registerMessageRenderer('subagent_status', (message, options, theme) => {
-		const details = message.details as any;
-		const lines = Array.isArray(details?.lines) ? details.lines : [];
-		const overflow = typeof details?.overflow === 'number' ? details.overflow : 0;
-		if (lines.length === 0 && overflow === 0) return undefined;
+	pi.registerMessageRenderer<SubagentStatusDetails>(
+		'subagent_status',
+		(message, options, theme) => {
+			const details = message.details;
+			const lines = Array.isArray(details?.lines) ? details.lines : [];
+			const overflow = typeof details?.overflow === 'number' ? details.overflow : 0;
+			if (lines.length === 0 && overflow === 0) return undefined;
 
-		return {
-			invalidate() {},
-			render(width: number): string[] {
-				const lineWidth = Math.max(0, width - 6);
-				const contentLines = [
-					`${theme.fg('accent', '•')} ${theme.fg('toolTitle', theme.bold('Subagent status'))}`,
-					...lines.map((line: string) => theme.fg('dim', truncateToWidth(line, lineWidth))),
-				];
+			return {
+				invalidate() {},
+				render(width: number): string[] {
+					const lineWidth = Math.max(0, width - 6);
+					const contentLines = [
+						`${theme.fg('accent', '•')} ${theme.fg('toolTitle', theme.bold('Subagent status'))}`,
+						...lines.map((line: string) => theme.fg('dim', truncateToWidth(line, lineWidth))),
+					];
 
-				if (overflow > 0) {
-					contentLines.push(theme.fg('muted', `+${overflow} more running.`));
-				}
-				if (!options.expanded) {
-					contentLines.push(theme.fg('muted', keyHint('app.tools.expand', 'to expand')));
-				}
+					if (overflow > 0) {
+						contentLines.push(theme.fg('muted', `+${overflow} more running.`));
+					}
+					if (!options.expanded) {
+						contentLines.push(theme.fg('muted', keyHint('app.tools.expand', 'to expand')));
+					}
 
-				const box = new Box(1, 1, (text: string) => theme.bg('customMessageBg', text));
-				box.addChild(new Text(contentLines.join('\n'), 0, 0));
-				return ['', ...box.render(width)];
-			},
-		};
-	});
+					const box = new Box(1, 1, (text: string) => theme.bg('customMessageBg', text));
+					box.addChild(new Text(contentLines.join('\n'), 0, 0));
+					return ['', ...box.render(width)];
+				},
+			};
+		},
+	);
 
 	// ── subagent_question message renderer ──
-	pi.registerMessageRenderer('subagent_question', (message, options, theme) => {
-		const details = message.details as any;
-		if (!details) return undefined;
+	pi.registerMessageRenderer<SubagentQuestionDetails>(
+		'subagent_question',
+		(message, options, theme) => {
+			const details = message.details;
+			if (!details) return undefined;
 
-		return {
-			invalidate() {},
-			render(width: number): string[] {
-				const name = details.name ?? 'subagent';
-				const agentTag = details.agent ? theme.fg('dim', ` (${details.agent})`) : '';
-				const bgFn = (text: string) => theme.bg('toolSuccessBg', text);
+			return {
+				invalidate() {},
+				render(width: number): string[] {
+					const name = details.name ?? 'subagent';
+					const agentTag = details.agent ? theme.fg('dim', ` (${details.agent})`) : '';
+					const bgFn = (text: string) => theme.bg('toolSuccessBg', text);
 
-				const icon = theme.fg('accent', '?');
-				const header = `${icon} ${theme.fg('toolTitle', theme.bold(name))}${agentTag} ${theme.fg('dim', '— asks a question')}`;
+					const icon = theme.fg('accent', '?');
+					const header = `${icon} ${theme.fg('toolTitle', theme.bold(name))}${agentTag} ${theme.fg('dim', '— asks a question')}`;
 
-				const contentLines = [header];
+					const contentLines = [header];
 
-				if (options.expanded) {
-					contentLines.push('');
-					contentLines.push(details.question ?? '');
-					contentLines.push('');
-					contentLines.push(
-						theme.fg('dim', `Reply: subagent_message({ name: "${name}", message: "…" })`),
-					);
-				} else {
-					const preview = (details.question ?? '').split('\n')[0].slice(0, width - 10);
-					contentLines.push(theme.fg('dim', preview));
-					contentLines.push(theme.fg('muted', keyHint('app.tools.expand', 'to expand')));
-				}
+					if (options.expanded) {
+						contentLines.push('');
+						contentLines.push(details.question ?? '');
+						contentLines.push('');
+						contentLines.push(
+							theme.fg('dim', `Reply: subagent_message({ name: "${name}", message: "…" })`),
+						);
+					} else {
+						const preview = (details.question ?? '').split('\n')[0]!.slice(0, width - 10);
+						contentLines.push(theme.fg('dim', preview));
+						contentLines.push(theme.fg('muted', keyHint('app.tools.expand', 'to expand')));
+					}
 
-				const box = new Box(1, 1, bgFn);
-				box.addChild(new Text(contentLines.join('\n'), 0, 0));
-				return ['', ...box.render(width)];
-			},
-		};
-	});
+					const box = new Box(1, 1, bgFn);
+					box.addChild(new Text(contentLines.join('\n'), 0, 0));
+					return ['', ...box.render(width)];
+				},
+			};
+		},
+	);
 }
 // test

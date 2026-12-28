@@ -82,13 +82,16 @@ describe('subagent-lifecycle [tmux]', { skip: !tmuxAvailable, timeout: PI_TIMEOU
 		// Verify: session file was created (shown in steer result)
 		const sessionMatch = screen.match(/Session:\s*(\S+\.jsonl)/);
 		if (sessionMatch) {
-			const sessionFile = sessionMatch[1];
+			const [, sessionFile] = sessionMatch;
+			assert.ok(sessionFile);
 			assert.ok(existsSync(sessionFile), `Subagent session file should exist: ${sessionFile}`);
 
 			const lines = readFileSync(sessionFile, 'utf8').trim().split('\n');
 			assert.ok(lines.length >= 2, `Session should have ≥2 entries, got ${lines.length}`);
 
-			const header = JSON.parse(lines[0]);
+			const [first] = lines;
+			assert.ok(first);
+			const header = JSON.parse(first);
 			assert.equal(header.type, 'session', 'First entry should be session header');
 			assert.ok(header.id, 'Session header should have an id');
 		}

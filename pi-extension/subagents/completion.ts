@@ -68,10 +68,12 @@ export interface PollResult {
  * Note: ask_question does NOT write a `.exit` sidecar — it keeps the session
  * open and signals the parent via a separate `.ask` file (see deliverPendingQuestion).
  */
-export function interpretExitSidecar(data: any): PollResult {
-	if (data?.type === 'error') {
+export function interpretExitSidecar(data: unknown): PollResult {
+	if (data && typeof data === 'object' && 'type' in data && data.type === 'error') {
 		const errorMessage =
-			typeof data.errorMessage === 'string' && data.errorMessage.trim() !== ''
+			'errorMessage' in data &&
+			typeof data.errorMessage === 'string' &&
+			data.errorMessage.trim() !== ''
 				? data.errorMessage
 				: 'Subagent exited with stopReason=error (no errorMessage in sidecar).';
 		return { reason: 'error', exitCode: 1, errorMessage };
@@ -84,7 +86,7 @@ function checkExitSidecar(sessionFile?: string): PollResult | null {
 	try {
 		const exitFile = `${sessionFile}.exit`;
 		if (existsSync(exitFile)) {
-			const data = JSON.parse(readFileSync(exitFile, 'utf-8'));
+			const data: unknown = JSON.parse(readFileSync(exitFile, 'utf-8'));
 			rmSync(exitFile, { force: true });
 			return interpretExitSidecar(data);
 		}
@@ -175,9 +177,9 @@ export async function pollForExit(
 				try {
 					const screen = await deps.readScreen(surface, 5);
 					const match = screen.match(markerRe);
+					// The caller (watchSubagent) removes any done file left behind.
 					if (match) {
-						// The caller (watchSubagent) removes any done file left behind.
-						return { reason: 'sentinel', exitCode: parseInt(match[1], 10) };
+						return { reason: 'sentinel', exitCode: parseInt(match[1]!, 10) };
 					}
 				} catch {}
 			}
@@ -190,7 +192,7 @@ export async function pollForExit(
 				screen = await deps.readScreen(surface, 50);
 			} catch {}
 			const match = markerRe ? screen.match(markerRe) : null;
-			if (match) return { reason: 'sentinel', exitCode: parseInt(match[1], 10) };
+			if (match) return { reason: 'sentinel', exitCode: parseInt(match[1]!, 10) };
 			// tmux prints its exit notice on the pane's bottom row, a screenful of blank lines below the output.
 			const output = screen
 				.split('\n')

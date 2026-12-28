@@ -27,7 +27,9 @@ it(
 		t.onTestFinished(() => {
 			execFileSync('rex', ['kill', session]);
 		});
-		const root = first.block_ids[0];
+		assert.ok(first);
+		const [root] = first.block_ids;
+		assert.ok(root);
 		const saved = { ...process.env };
 		t.onTestFinished(() => {
 			process.env = saved;
@@ -45,20 +47,28 @@ it(
 		const create = () => backend.launchSubagentSurface(idle, { cwd: dir, shellReadyDelayMs: 0 });
 		const panes = await Promise.all(Array.from({ length: 5 }, create));
 		const groups = Map.groupBy(panes, (p) => p.windowId);
-		assert.deepEqual([...groups.values()].map((g) => g.length).sort(), [1, 4]);
+		assert.deepEqual(
+			[...groups.values()].map((g) => g.length).sort((a, b) => a - b),
+			[1, 4],
+		);
 		const windows = () => rex('window', 'ls', '-s', session);
 		assert.equal(windows().active_window_id, first.window_id);
-		assert.equal(windows().windows[0].focused_block_id, root);
-		const full = [...groups.values()].find((g) => g.length === 4)!;
-		execFileSync('rex', ['window', 'rename', '-s', session, full[0].windowId, 'renamed']);
-		await backend.closeSurface(full[0].pane);
+		const [rootWindow] = windows().windows;
+		assert.ok(rootWindow);
+		assert.equal(rootWindow.focused_block_id, root);
+		const full = [...groups.values()].find((g) => g.length === 4);
+		assert.ok(full);
+		const [closing, remaining] = full;
+		assert.ok(closing && remaining);
+		execFileSync('rex', ['window', 'rename', '-s', session, closing.windowId, 'renamed']);
+		await backend.closeSurface(closing.pane);
 		const signal = AbortSignal.timeout(10000);
-		const gone = await pollForExit(full[0].pane, signal, { interval: 25 }, backend);
+		const gone = await pollForExit(closing.pane, signal, { interval: 25 }, backend);
 		assert.equal(gone.reason, 'pane-gone');
 
 		process.env.PI_SUBAGENT_ROOT_PANE = root;
 		process.env.PI_SUBAGENT_POOL_DIR = dir;
-		process.env.REX_BLOCK = full[1].pane;
+		process.env.REX_BLOCK = remaining.pane;
 		const nested = createRexBackend(join(dir, 'child'));
 		const scriptPath = join(dir, 'test launch.sh');
 		const trailer = prepareExitTrailer(scriptPath);
@@ -71,7 +81,7 @@ it(
 			shellReadyDelayMs: 60000,
 		});
 		assert.equal(child.launched, true);
-		assert.equal(child.windowId, full[0].windowId);
+		assert.equal(child.windowId, closing.windowId);
 		assert.equal(child.windowName, 'renamed');
 		assert.equal(await nested.paneState(child.pane), 'present');
 		await sleep(400);
@@ -85,7 +95,7 @@ it(
 		assert.equal(done.exitCode, 0);
 		assert.match(await nested.readScreen(child.pane, 50), new RegExp(trailer.doneNonce));
 		for (const { pane } of [...panes, child]) {
-			if (pane !== full[0].pane) await backend.closeSurface(pane);
+			if (pane !== closing.pane) await backend.closeSurface(pane);
 		}
 		assert.equal(windows().windows.length, 1);
 
@@ -112,7 +122,8 @@ it(
 		checkFocus('cleanup');
 		const agent = await create();
 		checkFocus('agent');
-		const user = rex('split', '-s', session, '-b', agent.pane, '--focus=false').block_ids[0];
+		const [user] = rex('split', '-s', session, '-b', agent.pane, '--focus=false').block_ids;
+		assert.ok(user);
 		checkFocus('user');
 		const another = await create();
 		checkFocus('another');

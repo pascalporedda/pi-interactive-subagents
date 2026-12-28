@@ -238,13 +238,18 @@ Status display is configured via `config.json` in the extension directory (copy 
 
 - [pi](https://github.com/badlogic/pi-mono)
 - Either Rex with its CLI or tmux
-- For a source checkout, run `pnpm install` to install dependencies.
 
-## Tests
+## Development
 
-Run `pnpm test` for unit tests. Run `node --test --test-concurrency=1 test/integration/{local-lifecycle,overflow-placement,rex}.test.ts` for isolated terminal tests. The lifecycle tests use the Pi CLI and a local test provider. Rex tests need a running Rex server and the CLI on PATH.
+The repo uses [Vite+](https://viteplus.dev/) (`vp`) with Node 26 (pinned in `.node-version`) and pnpm.
 
-The full `pnpm test:integration` suite also runs live model tests when started inside tmux. These use `openai/gpt-6.2-sol` for both Pi and its subagents, require OpenAI credentials and can incur charges.
+```bash
+vp install              # install dependencies
+vp check                # format, lint and type checks
+vp test run --project unit
+```
+
+Run `vp test run --project integration --no-file-parallelism` (or `pnpm test:integration`) for the terminal tests. The lifecycle tests use the Pi CLI and a local test provider. Rex tests need a running Rex server and the CLI on PATH. When started inside tmux, the suite also runs live model tests. These use `openai/gpt-6.2-sol` for both Pi and its subagents, require OpenAI credentials and can incur charges.
 
 ## Acknowledgements
 

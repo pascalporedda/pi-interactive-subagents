@@ -49,7 +49,7 @@ export default function (pi: ExtensionAPI) {
 			command: Type.String({ description: 'Bash command to execute' }),
 			timeout: Type.Optional(Type.Number({ description: 'Timeout in seconds (optional)' })),
 		}),
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
+		async execute(toolCallId, params, signal, onUpdate) {
 			const danger = isDangerous(params.command);
 			if (danger) {
 				throw new Error(danger);

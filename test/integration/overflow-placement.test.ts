@@ -72,13 +72,16 @@ describe('overflow placement (isolated tmux server)', { skip: !hasTmux }, () => 
 		]);
 		const socketPath = iso('display-message', '-p', '#{socket_path}');
 		const pid = iso('display-message', '-p', '#{pid}');
-		[rootPane, rootWindow] = iso(
+		const [pane, window] = iso(
 			'display-message',
 			'-p',
 			'-t',
 			't',
 			'#{pane_id}\t#{window_id}',
 		).split('\t');
+		assert.ok(pane && window);
+		rootPane = pane;
+		rootWindow = window;
 		process.env.TMUX = `${socketPath},${pid},0`;
 		process.env.TMUX_PANE = rootPane;
 	});
@@ -107,7 +110,9 @@ describe('overflow placement (isolated tmux server)', { skip: !hasTmux }, () => 
 			placed.map((p) => (p.placement === 'parent' ? 'parent' : p.windowName)),
 			['parent', 'parent', 'subagents-1', 'subagents-1', 'subagents-2'],
 		);
-		assert.equal(placed[0].windowId, rootWindow);
+		const [first, , third, fourth] = placed;
+		assert.ok(first && third && fourth);
+		assert.equal(first.windowId, rootWindow);
 		// Focus never moved off the orchestrator's window.
 		assert.equal(iso('display-message', '-p', '-t', 't', '#{window_id}'), rootWindow);
 		// Names survive automatic-rename.
@@ -122,19 +127,19 @@ describe('overflow placement (isolated tmux server)', { skip: !hasTmux }, () => 
 				...env,
 				PI_SUBAGENT_DEPTH: '1',
 				PI_SUBAGENT_ROOT_PANE: rootPane,
-				TMUX_PANE: placed[0].pane,
+				TMUX_PANE: first.pane,
 			},
 			cwd: tmpdir(),
 		});
 		assert.equal(nested.windowName, 'subagents-2');
 
 		// Closing the last panes of an overflow window removes the window.
-		closeSurface(placed[2].pane);
-		closeSurface(placed[3].pane);
+		closeSurface(third.pane);
+		closeSurface(fourth.pane);
 		assert.doesNotMatch(iso('list-windows', '-t', 't', '-F', '#{window_name}'), /subagents-1/);
 		// Closing an already-gone pane is tolerated.
-		assert.doesNotThrow(() => closeSurface(placed[2].pane));
-		assert.equal(paneExists(placed[2].pane), false);
+		assert.doesNotThrow(() => closeSurface(third.pane));
+		assert.equal(paneExists(third.pane), false);
 
 		// Freed slot is reused: next spawn reopens subagents-1.
 		const again = createSubagentSurface({ env, cwd: tmpdir() });

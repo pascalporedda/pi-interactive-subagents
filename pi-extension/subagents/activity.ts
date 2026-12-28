@@ -77,7 +77,7 @@ export interface SubagentActivityRecorder {
 	toolResult(toolCallId?: string, toolName?: string): void;
 	toolExecutionEnd(toolCallId?: string, toolName?: string): void;
 	askQuestion(): void;
-	sessionShutdown(reason: SubagentShutdownReason): void;
+	sessionShutdown(reason: SubagentShutdownReason | undefined): void;
 }
 
 const ACTIVITY_UPDATE_THROTTLE_MS = 500;
@@ -250,9 +250,8 @@ export function writeSubagentActivityFile(
 	} catch (error) {
 		try {
 			unlinkSync(tempFile);
-		} catch (cleanupError) {
+		} catch {
 			// Temp cleanup is best effort; preserve the original write/rename failure
-			void cleanupError;
 		}
 		throw error;
 	}

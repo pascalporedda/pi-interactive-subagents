@@ -12,11 +12,15 @@
  * (auto-exit is suppressed for that turn via `awaitingAnswer`), and the parent
  * replies with subagent_message — which lands as the subagent's next turn.
  */
-import type { ExtensionAPI } from '@mariozechner/pi-coding-agent';
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	SessionShutdownEvent,
+} from '@mariozechner/pi-coding-agent';
 import { Box, Text } from '@mariozechner/pi-tui';
 import { Type } from '@sinclair/typebox';
 import { writeFileSync } from 'node:fs';
-import { createSubagentActivityRecorder } from './activity.ts';
+import { createSubagentActivityRecorder, type SubagentShutdownReason } from './activity.ts';
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
 	return agentStarted;
@@ -38,19 +42,27 @@ export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
  * standalone session), so those agents auto-exit exactly as before.
  */
 export function runningChildrenCount(): number {
-	const fn = (globalThis as any)[Symbol.for('pi-subagents/running-children-count')];
+	const fn = (globalThis as Record<symbol, unknown>)[
+		Symbol.for('pi-subagents/running-children-count')
+	];
 	if (typeof fn !== 'function') return 0;
 	try {
-		const n = fn();
+		const n: unknown = fn();
 		return typeof n === 'number' && n > 0 ? n : 0;
 	} catch {
 		return 0;
 	}
 }
 
+interface TurnMessage {
+	role: string;
+	stopReason?: string;
+	errorMessage?: string;
+}
+
 export function shouldAutoExitOnAgentEnd(
 	_userTookOver: boolean,
-	messages: any[] | undefined,
+	messages: readonly TurnMessage[] | undefined,
 ): boolean {
 	// Manual input should not strand an auto-exit subagent. If the latest agent
 	// turn completed normally, close the session. Escape/abort still leaves it
@@ -86,7 +98,9 @@ export interface SubagentErrorInfo {
  * Returns `null` when the latest assistant turn completed normally or was
  * aborted by the user (handled separately by shouldAutoExitOnAgentEnd).
  */
-export function findLatestAssistantError(messages: any[] | undefined): SubagentErrorInfo | null {
+export function findLatestAssistantError(
+	messages: readonly TurnMessage[] | undefined,
+): SubagentErrorInfo | null {
 	if (!messages) return null;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
@@ -124,10 +138,10 @@ export default function (pi: ExtensionAPI) {
 		activityFile: process.env.PI_SUBAGENT_ACTIVITY_FILE,
 	});
 
-	function renderWidget(ctx: { ui: { setWidget: Function } }, _theme: any) {
+	function renderWidget(ctx: ExtensionContext) {
 		ctx.ui.setWidget(
 			'subagent-tools',
-			(_tui: any, theme: any) => {
+			(_tui, theme) => {
 				const box = new Box(1, 0, (text: string) => theme.bg('toolSuccessBg', text));
 
 				const label = subagentAgent || subagentName;
@@ -190,7 +204,7 @@ export default function (pi: ExtensionAPI) {
 		toolNames = tools.map((t) => t.name).sort();
 		denied = parseDeniedTools(deniedToolsValue);
 
-		renderWidget(ctx, null);
+		renderWidget(ctx);
 	});
 
 	pi.on('input', () => {
@@ -222,8 +236,7 @@ export default function (pi: ExtensionAPI) {
 		recorder.agentStart();
 	});
 
-	pi.on('agent_end', (event, ctx) => {
-		const messages = (event as any).messages as any[] | undefined;
+	pi.on('agent_end', ({ messages }, ctx) => {
 		// Never shut down while this session still has work in flight:
 		//  - awaitingAnswer: an ask_question is pending the orchestrator's reply.
 		//  - runningChildrenCount(): this subagent spawned its own children and is
@@ -276,47 +289,50 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on('turn_start', (event) => {
-		recorder.turnStart((event as any).turnIndex);
+		recorder.turnStart(event.turnIndex);
 	});
 
 	pi.on('turn_end', (event) => {
-		recorder.turnEnd((event as any).turnIndex);
+		recorder.turnEnd(event.turnIndex);
 	});
 
 	pi.on('before_provider_request', () => {
 		recorder.beforeProviderRequest();
 	});
 
-	pi.on('after_provider_response', () => {
-		recorder.afterProviderResponse();
-	});
+	(pi as ExtensionAPI & { on(event: 'after_provider_response', handler: () => void): void }).on(
+		'after_provider_response',
+		() => {
+			recorder.afterProviderResponse();
+		},
+	);
 
 	pi.on('message_update', (event) => {
-		recorder.messageUpdate((event as any).assistantMessageEvent?.type);
+		recorder.messageUpdate(event.assistantMessageEvent.type);
 	});
 
 	pi.on('tool_execution_start', (event) => {
-		recorder.toolExecutionStart((event as any).toolCallId, (event as any).toolName);
+		recorder.toolExecutionStart(event.toolCallId, event.toolName);
 	});
 
 	pi.on('tool_call', (event) => {
-		recorder.toolCall((event as any).toolCallId, (event as any).toolName);
+		recorder.toolCall(event.toolCallId, event.toolName);
 	});
 
 	pi.on('tool_execution_update', (event) => {
-		recorder.toolExecutionUpdate((event as any).toolCallId, (event as any).toolName);
+		recorder.toolExecutionUpdate(event.toolCallId, event.toolName);
 	});
 
 	pi.on('tool_result', (event) => {
-		recorder.toolResult((event as any).toolCallId, (event as any).toolName);
+		recorder.toolResult(event.toolCallId, event.toolName);
 	});
 
 	pi.on('tool_execution_end', (event) => {
-		recorder.toolExecutionEnd((event as any).toolCallId, (event as any).toolName);
+		recorder.toolExecutionEnd(event.toolCallId, event.toolName);
 	});
 
-	pi.on('session_shutdown', (event) => {
-		recorder.sessionShutdown((event as any).reason);
+	pi.on('session_shutdown', (event: SessionShutdownEvent & { reason?: SubagentShutdownReason }) => {
+		recorder.sessionShutdown(event.reason);
 	});
 
 	// Toggle expand/collapse with Ctrl+Alt+O
@@ -324,7 +340,7 @@ export default function (pi: ExtensionAPI) {
 		description: 'Toggle subagent tools widget',
 		handler: (ctx) => {
 			expanded = !expanded;
-			renderWidget(ctx, null);
+			renderWidget(ctx);
 		},
 	});
 
@@ -390,7 +406,7 @@ export default function (pi: ExtensionAPI) {
 		renderCall(args, theme) {
 			const text =
 				theme.fg('toolTitle', theme.bold('ask_question ')) +
-				theme.fg('muted', String((args as any).question ?? ''));
+				theme.fg('muted', String(args.question ?? ''));
 			return new Text(text, 0, 0);
 		},
 	});
