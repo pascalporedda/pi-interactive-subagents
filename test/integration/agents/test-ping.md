@@ -1,7 +1,7 @@
 ---
 name: test-ping
 description: Integration test agent — calls caller_ping instead of completing task
-model: google-vertex/gemini-4-neon
+model: openai/gpt-6.2-sol
 tools: read, bash
 spawning: false
 disable-model-invocation: true

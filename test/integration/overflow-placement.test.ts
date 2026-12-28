@@ -15,10 +15,12 @@ import {
   createSubagentSurface,
   closeSurface,
   paneExists,
-  pollForExit,
+  paneState,
+  readScreenAsync,
   sendCommand,
-  buildExitTrailer,
 } from "../../pi-extension/subagents/tmux.ts";
+
+import { buildExitTrailer, pollForExit } from "../../pi-extension/subagents/completion.ts";
 
 const SOCKET = `pi-test-overflow-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
 let hasTmux = true;
@@ -110,14 +112,15 @@ describe("overflow placement (isolated tmux server)", { skip: !hasTmux }, () => 
     const a = createSubagentSurface({ cwd: dir });
     await new Promise((r) => setTimeout(r, 500));
     sendCommand(a.pane, `(exit 4)${buildExitTrailer("ntest", doneFile)}`);
-    const done = await pollForExit(a.pane, new AbortController().signal, { interval: 100, doneFile, doneNonce: "ntest" });
+    const deps = { paneState, readScreen: readScreenAsync };
+    const done = await pollForExit(a.pane, new AbortController().signal, { interval: 100, doneFile, doneNonce: "ntest" }, deps);
     assert.deepEqual(done, { reason: "sentinel", exitCode: 4 });
     assert.equal(existsSync(doneFile), false);
 
     const b = createSubagentSurface({ cwd: dir });
     sendCommand(b.pane, `sleep 30${buildExitTrailer("ntest2", join(dir, "y.done"))}`);
     setTimeout(() => iso("kill-pane", "-t", b.pane), 300);
-    const gone = await pollForExit(b.pane, new AbortController().signal, { interval: 100, doneFile: join(dir, "y.done"), doneNonce: "ntest2" });
+    const gone = await pollForExit(b.pane, new AbortController().signal, { interval: 100, doneFile: join(dir, "y.done"), doneNonce: "ntest2" }, deps);
     assert.equal(gone.reason, "pane-gone");
     rmSync(dir, { recursive: true, force: true });
   });

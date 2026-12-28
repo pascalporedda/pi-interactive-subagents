@@ -27,12 +27,15 @@ import {
   createSurface,
   createSurfaceSplit,
   sendCommand,
-  sendLongCommand,
   readScreen,
   readScreenAsync,
   closeSurface,
-  shellEscape,
 } from "../../pi-extension/subagents/tmux.ts";
+import { shellEscape, writeLaunchScript, scriptCommand } from "../../pi-extension/subagents/launch.ts";
+
+function sendLongCommand(surface: string, command: string, options?: { scriptPath?: string }) {
+  sendCommand(surface, scriptCommand(writeLaunchScript(command, options)));
+}
 
 // Re-export tmux primitives for tests
 export {
@@ -67,8 +70,8 @@ const EXTENSION_SOURCE = join(PROJECT_ROOT, "pi-extension", "subagents", "index.
 
 // ── Configuration ──
 
-/** Model used for integration tests. Override with PI_TEST_MODEL env var. */
-export const TEST_MODEL = process.env.PI_TEST_MODEL ?? "google-vertex/gemini-4-neon";
+/** Use the same model for parent Pi sessions and test agents. */
+export const TEST_MODEL = "openai/gpt-6.2-sol";
 
 /** Per-test timeout in ms. Override with PI_TEST_TIMEOUT env var. */
 export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
@@ -206,9 +209,8 @@ export function startPi(
   surface: string,
   testDir: string,
   task: string,
-  opts?: { model?: string; extraArgs?: string },
+  opts?: { extraArgs?: string },
 ): void {
-  const model = opts?.model ?? TEST_MODEL;
   const extra = opts?.extraArgs ?? "";
 
   // Force pi to load the working-tree extension (not an installed pi-package
@@ -220,7 +222,7 @@ export function startPi(
     `pi`,
     `-ne`,
     `-e ${shellEscape(EXTENSION_SOURCE)}`,
-    `--model ${shellEscape(model)}`,
+    `--model ${shellEscape(TEST_MODEL)}`,
     extra,
     shellEscape(task),
   ]

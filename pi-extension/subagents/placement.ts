@@ -131,6 +131,17 @@ function readConfigFile(configPath: string, examplePath: string): { source: stri
   return null;
 }
 
+export function loadTerminalConfig(configPath = DEFAULT_CONFIG_PATH, examplePath = CONFIG_EXAMPLE_PATH) {
+  const file = readConfigFile(configPath, examplePath);
+  if (!file) return undefined;
+  try {
+    const config: unknown = JSON.parse(file.raw);
+    return { config, source: file.source };
+  } catch (error) {
+    throw new Error(`Invalid JSON in subagent config ${file.source}: ${(error as Error).message}`);
+  }
+}
+
 /**
  * Resolve N/M. Precedence: env vars (PI_SUBAGENT_MAX_PARENT_PANES,
  * PI_SUBAGENT_MAX_PANES_PER_WINDOW) > config.json `panes` > defaults.
@@ -140,17 +151,8 @@ export function loadPaneLimits(
   configPath = DEFAULT_CONFIG_PATH,
   examplePath = CONFIG_EXAMPLE_PATH,
 ): PaneLimits {
-  const file = readConfigFile(configPath, examplePath);
-  let fromFile: Partial<PaneLimits> = {};
-  if (file) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(file.raw);
-    } catch (error) {
-      throw new Error(`Invalid JSON in subagent config ${file.source}: ${(error as Error).message}`);
-    }
-    fromFile = parsePaneConfig(parsed, file.source);
-  }
+  const file = loadTerminalConfig(configPath, examplePath);
+  const fromFile = file ? parsePaneConfig(file.config, file.source) : {};
   return {
     maxParentPanes:
       parseEnvLimit(env.PI_SUBAGENT_MAX_PARENT_PANES, "PI_SUBAGENT_MAX_PARENT_PANES", 0) ??

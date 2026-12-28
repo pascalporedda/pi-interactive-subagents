@@ -15,20 +15,9 @@ import {
   rmSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import {
-  isMuxAvailable,
-  muxSetupHint,
-  createSubagentSurface,
-  describeSurface,
-  prepareExitTrailer,
-  doneMarkerRegex,
-  sendCommand,
-  sendLongCommand,
-  pollForExit,
-  closeSurface,
-  shellEscape,
-  readScreen,
-} from "./tmux.ts";
+import { createBackend, describeSurface, type SurfaceInfo, type TerminalBackend } from "./terminal.ts";
+import { prepareExitTrailer, doneMarkerRegex, pollForExit } from "./completion.ts";
+import { sendLongCommand, shellEscape } from "./launch.ts";
 import { currentDepth } from "./placement.ts";
 
 import {
@@ -554,18 +543,6 @@ function getShellReadyDelayMs(): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 500;
 }
 
-function muxUnavailableResult() {
-  return {
-    content: [
-      {
-        type: "text" as const,
-        text: `Subagents require tmux. ${muxSetupHint()}`,
-      },
-    ],
-    details: { error: "tmux not available" },
-  };
-}
-
 /**
  * Build the internal artifact directory path for the current session.
  * Used by the subagents extension to stash task files, system prompts, and
@@ -651,6 +628,7 @@ interface SubagentResult {
  * State for a launched (but not yet completed) subagent.
  */
 interface RunningSubagent {
+  backend: TerminalBackend;
   id: string;
   name: string;
   task: string;
@@ -1072,27 +1050,27 @@ function resolveRunningByName(name: string):
  * collapsed to spaces because each newline submits a turn in the child's TUI
  * editor; a multi-line message would otherwise fire as several partial turns.
  */
-function steerSubagent(
+async function steerSubagent(
   running: RunningSubagent,
   message: string,
-  send: (surface: string, command: string) => void = sendCommand,
-): { ok: true } | { error: string } {
+  send?: (surface: string, command: string) => void | Promise<void>,
+): Promise<{ ok: true } | { error: string }> {
   const flattened = message.replace(/\s*\n\s*/g, " ").trim();
   try {
-    send(running.surface, flattened);
+    await (send ?? running.backend.sendCommand)(running.surface, flattened);
     return { ok: true };
   } catch (error: any) {
     return {
       error:
-        `Failed to deliver message to subagent "${running.name}" via tmux: ` +
+        `Failed to deliver message to subagent "${running.name}" via ${running.backend?.kind ?? "terminal"}: ` +
         `${error?.message ?? String(error)}`,
     };
   }
 }
 
-function handleSubagentSteer(
+async function handleSubagentSteer(
   params: { name?: string; message?: string },
-  send: (surface: string, command: string) => void = sendCommand,
+  send?: (surface: string, command: string) => void | Promise<void>,
 ) {
   const message = params.message?.trim();
   if (!message) {
@@ -1112,7 +1090,7 @@ function handleSubagentSteer(
   const now = Date.now();
   observeRunningSubagent(running, now);
 
-  const steer = steerSubagent(running, message, send);
+  const steer = await steerSubagent(running, message, send);
   if ("error" in steer) {
     return {
       content: [{ type: "text" as const, text: steer.error }],
@@ -1235,16 +1213,6 @@ function startWidgetRefresh() {
   (globalThis as any)[WIDGET_INTERVAL_KEY] = widgetInterval;
 }
 
-/**
- * Launch a subagent: creates the multiplexer pane, builds the command, and
- * sends it. Returns a RunningSubagent — does NOT poll.
- *
- * Call watchSubagent() on the returned object to observe completion.
- */
-/**
- * Root orchestrator pane id handed to children via PI_SUBAGENT_ROOT_PANE so
- * nested subagents share (only) their root's overflow pool.
- */
 /** File-name-safe slug of a subagent name; `fallback` when nothing usable remains. */
 function slugifyName(name: string | undefined, fallback: string): string {
   return (
@@ -1257,14 +1225,36 @@ function slugifyName(name: string | undefined, fallback: string): string {
   );
 }
 
-function subagentRootPane(fallback: string): string {
-  return process.env.PI_SUBAGENT_ROOT_PANE || process.env.TMUX_PANE || fallback;
+function terminalEnvironment(backend: TerminalBackend): string[] {
+  const values = [
+    `PI_SUBAGENT_ROOT_PANE=${shellEscape(backend.rootPane)}`,
+    `PI_SUBAGENT_BACKEND=${backend.kind}`,
+  ];
+  if (backend.poolDir) values.push(`PI_SUBAGENT_POOL_DIR=${shellEscape(backend.poolDir)}`);
+  return values;
+}
+
+/** Close a newly allocated pane if launch fails before the watcher takes ownership. */
+async function launchInPane<T>(
+  backend: TerminalBackend,
+  cwd: string,
+  launch: (surface: SurfaceInfo) => Promise<T>,
+): Promise<T> {
+  const created = await backend.createSubagentSurface({ cwd });
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+    return await launch(created);
+  } catch (error) {
+    await safeCloseSurface(backend, created.pane);
+    throw error;
+  }
 }
 
 async function launchSubagent(
-  params: typeof SubagentParams.static,
-  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
-  options?: { surface?: string },
+  params: typeof SubagentParams.static & { name: string },
+  ctx: ExtensionContext,
+  backend: TerminalBackend,
+  created: SurfaceInfo,
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const id = Math.random().toString(16).slice(2, 10);
@@ -1297,16 +1287,8 @@ async function launchSubagent(
   ].join("-");
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
 
-  // Use pre-created surface (parallel mode) or create a new one.
-  // For new surfaces, pause briefly so the shell is ready before sending the command.
-  const surfacePreCreated = !!options?.surface;
-  const created = surfacePreCreated ? null : createSubagentSurface({ cwd: ctx.cwd });
-  const surface = options?.surface ?? created!.pane;
-  const location = created ? describeSurface(created) : undefined;
-  if (!surfacePreCreated) {
-    await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-  }
-
+  const surface = created.pane;
+  const location = describeSurface(created, backend.kind);
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
 
   if (launchBehavior.seededSessionMode) {
@@ -1374,7 +1356,7 @@ async function launchSubagent(
     const { doneNonce, doneFile, trailer } = prepareExitTrailer(launchScriptFile);
     const command = `${cdPrefix}${cmdParts.join(" ")}${trailer}`;
 
-    sendLongCommand(surface, command, {
+    await sendLongCommand(backend, surface, command, {
       scriptPath: launchScriptFile,
       scriptPreamble: [
         `# Claude Code subagent launch script for ${params.name}`,
@@ -1384,6 +1366,7 @@ async function launchSubagent(
     });
 
     const running: RunningSubagent = {
+      backend,
       id,
       name: params.name,
       task: params.task,
@@ -1478,7 +1461,7 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
   envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
-  envParts.push(`PI_SUBAGENT_ROOT_PANE=${shellEscape(subagentRootPane(surface))}`);
+  envParts.push(...terminalEnvironment(backend));
   // Depth for nested-spawn detection (bash-guard branches on this): the child
   // is always at least one level deeper than this process.
   envParts.push(`PI_SUBAGENT_DEPTH=${shellEscape(String(currentDepth() + 1))}`);
@@ -1523,7 +1506,7 @@ async function launchSubagent(
   const launchScriptFile = join(artifactDir, "subagent-scripts", `${slugifyName(params.name, "subagent")}-${id}.sh`);
   const { doneNonce, doneFile, trailer } = prepareExitTrailer(launchScriptFile);
   const command = `${piCommand}${trailer}`;
-  sendLongCommand(surface, command, {
+  await sendLongCommand(backend, surface, command, {
     scriptPath: launchScriptFile,
     scriptPreamble: [
       `# Subagent launch script for ${params.name}`,
@@ -1534,6 +1517,7 @@ async function launchSubagent(
   });
 
   const running: RunningSubagent = {
+    backend,
     id,
     name: params.name,
     task: params.task,
@@ -1626,9 +1610,9 @@ function deliverPendingQuestion(running: RunningSubagent): void {
 }
 
 /** Pane cleanup must never flip a successful result into a failure. */
-function safeCloseSurface(surface: string): void {
+async function safeCloseSurface(backend: TerminalBackend, surface: string): Promise<void> {
   try {
-    closeSurface(surface);
+    await backend.closeSurface(surface);
   } catch {}
 }
 
@@ -1649,14 +1633,14 @@ async function watchSubagent(
         observeRunningSubagent(running);
         deliverPendingQuestion(running);
       },
-    });
+    }, running.backend);
 
     // The done file may still appear after an .exit-sidecar completion; never leave it behind.
     if (running.doneFile) rmSync(running.doneFile, { force: true });
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
-    if (result.reason === "pane-gone" || result.reason === "tmux-unreachable") {
-      // Pane was killed/closed (or tmux stopped answering) without a completion signal: report an error
+    if (result.reason === "pane-gone" || result.reason === "tmux-unreachable" || result.reason === "rex-unreachable") {
+      // Pane was killed/closed (or the terminal stopped answering) without a completion signal: report an error
       // (with whatever the agent last said) instead of waiting forever.
       runningSubagents.delete(running.id);
       const lastMessage =
@@ -1687,7 +1671,7 @@ async function watchSubagent(
 
       if (!summary) {
         try {
-          summary = readScreen(surface, 200)
+          summary = (await running.backend.readScreen(surface, 200))
             .replace(doneMarkerRegex(), "")
             .trimEnd();
         } catch {}
@@ -1707,7 +1691,7 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      safeCloseSurface(surface);
+      await safeCloseSurface(running.backend, surface);
       runningSubagents.delete(running.id);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
@@ -1735,7 +1719,7 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    safeCloseSurface(surface);
+    await safeCloseSurface(running.backend, surface);
     runningSubagents.delete(running.id);
 
     return {
@@ -1750,7 +1734,7 @@ async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
-    safeCloseSurface(surface);
+    await safeCloseSurface(running.backend, surface);
     runningSubagents.delete(running.id);
 
     if (signal.aborted) {
@@ -1776,9 +1760,11 @@ async function watchSubagent(
 }
 
 export default function subagentsExtension(pi: ExtensionAPI) {
+  let terminal: TerminalBackend | undefined;
   latestPi = pi;
   // Capture the UI context for widget updates
   pi.on("session_start", (_event, ctx) => {
+    terminal = undefined;
     latestCtx = ctx;
     // pi runs multiple sessions in one process. A prior session's shutdown
     // aborts the shared module poll-abort controller; install a fresh one so
@@ -1893,12 +1879,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
-        // Validate prerequisites (need mux + a session file to derive the
-        // artifact dir that hosts this session's name registry).
-        if (!isMuxAvailable()) {
-          return muxUnavailableResult();
-        }
-
+        // A persisted session owns the name registry and shared Rex tab state.
         if (!ctx.sessionManager.getSessionFile()) {
           return {
             content: [
@@ -1924,10 +1905,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // whole session, running or finished. Reserve the chosen name
         // synchronously (before any await) so parallel spawns don't collide.
         let reservedName: string | null = null;
-        if (!params.name?.trim()) {
+        let name = params.name;
+        if (!name?.trim()) {
           const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
-          params.name = uniqueRunningName(params.agent, registryNames);
-          reservedName = params.name;
+          name = uniqueRunningName(params.agent, registryNames);
+          reservedName = name;
           reservedNames.add(reservedName);
         }
 
@@ -1936,7 +1918,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // from then on uniqueRunningName tracks it via the running map.
         let running;
         try {
-          running = await launchSubagent(params, ctx);
+          const backend = terminal ??= createBackend(parentArtifactDir);
+          const launchParams = { ...params, name };
+          running = await launchInPane(backend, ctx.cwd, created =>
+            launchSubagent(launchParams, ctx, backend, created),
+          );
         } finally {
           if (reservedName) reservedNames.delete(reservedName);
         }
@@ -2005,7 +1991,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             {
               type: "text",
               text:
-                `Sub-agent "${params.name}" launched${running.location ? ` ${running.location}` : ""} and is now running in the background. ` +
+                `Sub-agent "${running.name}" launched${running.location ? ` ${running.location}` : ""} and is now running in the background. ` +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -2013,7 +1999,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           ],
           details: {
             id: running.id,
-            name: params.name,
+            name: running.name,
             task: params.task,
             agent: params.agent,
             sessionFile: running.sessionFile,
@@ -2079,7 +2065,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
 
         // Fallback (shouldn't happen)
-        const text = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
+        const text = result.content[0]?.type === "text" ? result.content[0].text : "";
         return new Text(theme.fg("dim", text), 0, 0);
       },
     });
@@ -2202,7 +2188,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
 
         // Fallback / error
-        const text = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
+        const text = result.content[0]?.type === "text" ? result.content[0].text : "";
         return new Text(theme.fg("dim", text), 0, 0);
       },
 
@@ -2211,10 +2197,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         if (!requestedName) {
           const err = "Provide the subagent's `name` to steer (if running) or resume (if finished).";
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
-        }
-
-        if (!isMuxAvailable()) {
-          return muxUnavailableResult();
         }
 
         // ── Steer a running subagent ──
@@ -2284,10 +2266,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // transcript doesn't block the UI.
         const entryCountBefore = countSessionEntryLines(sessionPath);
 
-        const createdSurface = createSubagentSurface({ cwd: ctx.cwd });
-        const surface = createdSurface.pane;
-        await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-
+        const backend = terminal ??= createBackend(parentArtifactDir);
         // Build pi resume command
         const parts = ["pi", "--session", shellEscape(sessionPath)];
 
@@ -2337,7 +2316,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ROOT_PANE=${shellEscape(subagentRootPane(surface))}`);
+        resumeEnvParts.push(...terminalEnvironment(backend));
         // The resumed subagent runs one level below the resumer (resumer depth + 1,
         // not its original depth), plus the loose bash-guard hard-block floor.
         resumeEnvParts.push(`PI_SUBAGENT_DEPTH=${shellEscape(String(currentDepth() + 1))}`);
@@ -2362,19 +2341,25 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           trailer: resumeTrailer,
         } = prepareExitTrailer(launchScriptFile);
         const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${resumeTrailer}`;
-        sendLongCommand(surface, command, {
-          scriptPath: launchScriptFile,
-          scriptPreamble: [
-            `# Subagent resume script for ${name}`,
-            `# Generated: ${new Date().toISOString()}`,
-            `# Session: ${sessionPath}`,
-            `# Surface: ${surface}`,
-            ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-          ].join("\n"),
+        const createdSurface = await launchInPane(backend, ctx.cwd, async created => {
+          const surface = created.pane;
+          await sendLongCommand(backend, surface, command, {
+            scriptPath: launchScriptFile,
+            scriptPreamble: [
+              `# Subagent resume script for ${name}`,
+              `# Generated: ${new Date().toISOString()}`,
+              `# Session: ${sessionPath}`,
+              `# Surface: ${surface}`,
+              ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
+            ].join("\n"),
+          });
+          return created;
         });
+        const surface = createdSurface.pane;
 
         // Register as a running subagent for widget tracking
         const running: RunningSubagent = {
+          backend,
           id,
           name,
           task: message,
@@ -2385,7 +2370,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           activityFile,
           doneFile: resumeDoneFile,
           doneNonce: resumeDoneNonce,
-          location: describeSurface(createdSurface),
+          location: describeSurface(createdSurface, backend.kind),
           interactive,
           statusState: createStatusState({
             source: "pi",
@@ -2497,6 +2482,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     if (!details) return undefined;
 
     return {
+      invalidate() {},
       render(width: number): string[] {
         const name = details.name ?? "subagent";
         const exitCode = details.exitCode ?? 0;
@@ -2610,6 +2596,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     if (lines.length === 0 && overflow === 0) return undefined;
 
     return {
+      invalidate() {},
       render(width: number): string[] {
         const lineWidth = Math.max(0, width - 6);
         const contentLines = [
@@ -2637,6 +2624,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     if (!details) return undefined;
 
     return {
+      invalidate() {},
       render(width: number): string[] {
         const name = details.name ?? "subagent";
         const agentTag = details.agent ? theme.fg("dim", ` (${details.agent})`) : "";
