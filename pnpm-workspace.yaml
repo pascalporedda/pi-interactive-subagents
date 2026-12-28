@@ -2,8 +2,5 @@ allowBuilds:
   '@google/genai': false
   koffi: false
   protobufjs: false
-catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@8.4.4000
-  vite-plus: 1.11.0
 overrides:
-  vite@*: 'catalog:'
+  vite@*: npm:@voidzero-dev/vite-plus-core@8.4.5000
