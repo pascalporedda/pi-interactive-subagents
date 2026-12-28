@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { visibleWidth } from '@mariozechner/pi-tui';
+import { visibleWidth } from '@earendil-works/pi-tui';
 import subagentsExtension, { __test__ as testApi } from '../pi-extension/subagents/index.ts';
 import type {
 	AgentEndEvent,
@@ -14,13 +14,15 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionHandler,
+	ExtensionToolContext,
 	InputEvent,
 	InputEventResult,
 	MessageRenderer,
+	MessageRenderOptions,
 	Theme,
 	ToolDefinition,
-} from '@mariozechner/pi-coding-agent';
-import { TypeGuard, type TObject, type TSchema } from '@sinclair/typebox';
+} from '@earendil-works/pi-coding-agent';
+import { Type, type Static, type TObject, type TSchema } from 'typebox';
 
 import {
 	getLeafId,
@@ -152,15 +154,27 @@ function createMockExtensionApi(
 	> = {
 		on(event: string, handler: unknown) {
 			on(event, handler as CapturedHandler);
+			return () => {};
 		},
-		registerTool(tool) {
-			assert.ok(TypeGuard.IsObject(tool.parameters));
+		registerTool<TParams extends TSchema, TDetails, TState>(
+			tool: ToolDefinition<TParams, TDetails, TState>,
+		) {
+			assert.ok(Type.IsObject(tool.parameters));
+			const { renderCall } = tool;
 			registeredTools.push({
 				name: tool.name,
 				description: tool.description,
 				parameters: tool.parameters,
-				execute: (...args) => tool.execute(...args),
-				renderCall: tool.renderCall,
+				execute: (id, params, signal, onUpdate, ctx) =>
+					tool.execute(id, params as Static<TParams>, signal, onUpdate, ctx),
+				renderCall:
+					renderCall &&
+					((args, theme, context) =>
+						renderCall(
+							args as Static<TParams>,
+							theme,
+							context as Parameters<NonNullable<typeof renderCall>>[2],
+						)),
 			});
 		},
 		registerCommand(name: string, command: Parameters<ExtensionAPI['registerCommand']>[1]) {
@@ -182,9 +196,16 @@ function createMockExtensionApi(
 	return { registeredTools, registeredCommands, registeredMessageRenderers, sentUserMessages };
 }
 
-function createMockContext(overrides: Partial<ExtensionContext> = {}): ExtensionContext {
-	return overrides as ExtensionContext;
+function createMockContext(overrides: Partial<ExtensionToolContext> = {}): ExtensionToolContext {
+	return overrides as ExtensionToolContext;
 }
+
+const expandedRenderOptions: MessageRenderOptions = {
+	expanded: true,
+	outputPad: 0,
+	keyText: () => '',
+	keyHint: (_keybinding, description) => description,
+};
 
 function firstText({ content }: Pick<AgentToolResult<unknown>, 'content'>): string {
 	const [block] = content;
@@ -2147,7 +2168,9 @@ describe('tool registration', () => {
 			'agent and task must be required',
 		);
 		// `name` is now optional and purely cosmetic.
-		assert.ok(typeof props.name?.description === 'string');
+		assert.ok(
+			props.name && 'description' in props.name && typeof props.name.description === 'string',
+		);
 		assert.match(props.name.description, /cosmetic/i);
 		// The removed override knobs must be gone.
 		for (const gone of [
@@ -2197,8 +2220,8 @@ describe('tool registration', () => {
 			'only name/message should remain (sessionId dropped)',
 		);
 		assert.ok(props.message && props.name);
-		assert.equal(props.message.type, 'string');
-		assert.equal(props.name.type, 'string');
+		assert.ok(Type.IsString(props.message));
+		assert.ok(Type.IsString(props.name));
 		assert.deepEqual(
 			messageTool.parameters.required?.slice().sort((a, b) => a.localeCompare(b)),
 			['message', 'name'],
@@ -2759,7 +2782,7 @@ describe('subagent status renderer', () => {
 					overflow: 2,
 				},
 			},
-			{ expanded: true },
+			expandedRenderOptions,
 			createTheme(),
 		);
 		assert.ok(rendered);
@@ -2789,7 +2812,7 @@ describe('subagent status renderer', () => {
 				content: 'Subagent status:\n• Worker running 5m, active (bash 2m).',
 				details: { lines: ['Worker running 5m, active (bash 2m).'], overflow: 0 },
 			},
-			{ expanded: true },
+			expandedRenderOptions,
 			createTheme(),
 		);
 

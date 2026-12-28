@@ -9,11 +9,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createServer } from 'node:http';
 import type {
 	ExtensionAPI,
-	ExtensionContext,
 	ExtensionHandler,
+	ExtensionToolContext,
 	SessionShutdownEvent,
 	SessionStartEvent,
-} from '@mariozechner/pi-coding-agent';
+} from '@earendil-works/pi-coding-agent';
 
 import subagents from '../../pi-extension/subagents/index.ts';
 import { rexAvailable, rexJson as rex } from './harness.ts';
@@ -135,7 +135,7 @@ for (const kind of ['rex', 'tmux'] as const) {
 					getSessionId: () => 'parent',
 					getSessionDir: () => dir,
 				},
-			} as ExtensionContext;
+			} as ExtensionToolContext;
 			const api: Pick<
 				ExtensionAPI,
 				'on' | 'registerTool' | 'registerCommand' | 'registerMessageRenderer' | 'sendMessage'
@@ -143,12 +143,13 @@ for (const kind of ['rex', 'tmux'] as const) {
 				on(event: string, handler: unknown) {
 					if (event === 'session_shutdown') {
 						const shutdown = handler as ExtensionHandler<SessionShutdownEvent>;
-						t.onTestFinished(() => shutdown({ type: 'session_shutdown' }, ctx));
+						t.onTestFinished(() => shutdown({ type: 'session_shutdown', reason: 'quit' }, ctx));
 					}
 					if (event === 'session_start') {
 						const start = handler as ExtensionHandler<SessionStartEvent>;
 						void start({ type: 'session_start', reason: 'startup' }, ctx);
 					}
+					return () => {};
 				},
 				registerTool(tool) {
 					tools.set(tool.name, tool);

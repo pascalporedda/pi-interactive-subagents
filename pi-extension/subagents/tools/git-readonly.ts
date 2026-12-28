@@ -9,9 +9,9 @@
  * frontmatter lists `git`. See getToolExtensionPath in ../index.ts.
  */
 import { spawn } from 'node:child_process';
-import type { ExtensionAPI } from '@mariozechner/pi-coding-agent';
-import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from '@mariozechner/pi-coding-agent';
-import { Type } from '@sinclair/typebox';
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
 
 const SIMPLE_SUBCOMMANDS = new Set([
 	'status',

@@ -77,7 +77,7 @@ export interface SubagentActivityRecorder {
 	toolResult(toolCallId?: string, toolName?: string): void;
 	toolExecutionEnd(toolCallId?: string, toolName?: string): void;
 	askQuestion(): void;
-	sessionShutdown(reason: SubagentShutdownReason | undefined): void;
+	sessionShutdown(reason: SubagentShutdownReason): void;
 }
 
 const ACTIVITY_UPDATE_THROTTLE_MS = 500;

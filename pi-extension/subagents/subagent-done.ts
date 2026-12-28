@@ -12,15 +12,11 @@
  * (auto-exit is suppressed for that turn via `awaitingAnswer`), and the parent
  * replies with subagent_message — which lands as the subagent's next turn.
  */
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	SessionShutdownEvent,
-} from '@mariozechner/pi-coding-agent';
-import { Box, Text } from '@mariozechner/pi-tui';
-import { Type } from '@sinclair/typebox';
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { Box, Text } from '@earendil-works/pi-tui';
+import { Type } from 'typebox';
 import { writeFileSync } from 'node:fs';
-import { createSubagentActivityRecorder, type SubagentShutdownReason } from './activity.ts';
+import { createSubagentActivityRecorder } from './activity.ts';
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
 	return agentStarted;
@@ -300,12 +296,9 @@ export default function (pi: ExtensionAPI) {
 		recorder.beforeProviderRequest();
 	});
 
-	(pi as ExtensionAPI & { on(event: 'after_provider_response', handler: () => void): void }).on(
-		'after_provider_response',
-		() => {
-			recorder.afterProviderResponse();
-		},
-	);
+	pi.on('after_provider_response', () => {
+		recorder.afterProviderResponse();
+	});
 
 	pi.on('message_update', (event) => {
 		recorder.messageUpdate(event.assistantMessageEvent.type);
@@ -331,7 +324,7 @@ export default function (pi: ExtensionAPI) {
 		recorder.toolExecutionEnd(event.toolCallId, event.toolName);
 	});
 
-	pi.on('session_shutdown', (event: SessionShutdownEvent & { reason?: SubagentShutdownReason }) => {
+	pi.on('session_shutdown', (event) => {
 		recorder.sessionShutdown(event.reason);
 	});
 

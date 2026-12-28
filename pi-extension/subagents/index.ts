@@ -2,10 +2,10 @@ import type {
 	AgentToolResult,
 	ExtensionAPI,
 	ExtensionContext,
-} from '@mariozechner/pi-coding-agent';
-import { keyHint } from '@mariozechner/pi-coding-agent';
-import { Type, type Static } from '@sinclair/typebox';
-import { Box, Text, truncateToWidth, visibleWidth } from '@mariozechner/pi-tui';
+} from '@earendil-works/pi-coding-agent';
+import { keyHint } from '@earendil-works/pi-coding-agent';
+import { Type, type Static } from 'typebox';
+import { Box, Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1363,7 +1363,7 @@ async function startLaunchScript(
 
 /** Launch a subagent. A launch that fails takes the session files it wrote with it, so no orphan session is left to resume. */
 async function launchSubagent(
-	params: typeof SubagentParams.static & { name: string },
+	params: Static<typeof SubagentParams> & { name: string },
 	ctx: ExtensionContext,
 	backend: TerminalBackend,
 ): Promise<RunningSubagent> {
@@ -1378,7 +1378,7 @@ async function launchSubagent(
 
 /** `sessionFiles` collects the session files written here, for launchSubagent to remove on failure. */
 async function writeAndStartSubagent(
-	params: typeof SubagentParams.static & { name: string },
+	params: Static<typeof SubagentParams> & { name: string },
 	ctx: ExtensionContext,
 	backend: TerminalBackend,
 	sessionFiles: string[],
