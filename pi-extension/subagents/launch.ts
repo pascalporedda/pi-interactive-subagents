@@ -9,7 +9,7 @@ export function shellEscape(s: string): string {
 }
 
 /**
- * Send a long command to a pane by writing it to a script file first.
+ * Write the launch script before creating the pane.
  * This avoids terminal line-wrapping issues that break commands exceeding the
  * pane's column width when sent character-by-character via sendCommand.
  *
@@ -38,14 +38,5 @@ export function writeLaunchScript(command: string, options?: { scriptPath?: stri
 }
 
 export function scriptCommand(path: string): string {
-  return `bash ${shellEscape(path)}`;
-}
-
-export async function sendLongCommand(
-  backend: import("./terminal.ts").TerminalBackend,
-  surface: string,
-  command: string,
-  options: { scriptPath: string; scriptPreamble: string },
-): Promise<void> {
-  await backend.sendCommand(surface, scriptCommand(writeLaunchScript(command, options)));
+  return ` bash ${shellEscape(path)}`;
 }

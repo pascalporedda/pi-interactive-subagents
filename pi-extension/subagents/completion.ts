@@ -49,7 +49,7 @@ export function doneMarkerRegex(nonce = "\\w+?"): RegExp {
 
 export interface PollResult {
   /** How the subagent exited. "pane-gone" = the pane vanished without any completion signal. */
-  reason: "done" | "sentinel" | "error" | "pane-gone" | "tmux-unreachable" | "rex-unreachable";
+  reason: "done" | "sentinel" | "error" | "pane-dead" | "pane-gone" | "tmux-unreachable" | "rex-unreachable";
   /** Shell exit code (from done file / marker). 0 for file-based exits; 1 for pane-gone. */
   exitCode: number;
   /** Error for a failed command, closed pane or unreachable backend. */
@@ -111,6 +111,10 @@ function checkDoneFile(doneFile?: string): PollResult | null {
 
 /** Consecutive "unknown" pane checks before pollForExit gives up (~30 s at 1 s interval). */
 export const UNREACHABLE_CHECKS = 30;
+
+/** Screen lines read from a retained dead pane, and how many of them the failure report keeps. */
+const DEAD_PANE_SCREEN_LINES = 50;
+const DEAD_PANE_REPORT_LINES = 20;
 
 export const __pollForExitTest__ = { interpretExitSidecar };
 
@@ -183,6 +187,29 @@ export async function pollForExit(
           }
         } catch {}
       }
+    } else if (state === "dead") {
+      // The process has exited, so whatever completion file exists now is final.
+      const late = checkExitSidecar(options.sessionFile) ?? checkDoneFile(options.doneFile);
+      if (late) return late;
+      let screen = "";
+      try {
+        screen = await deps.readScreen(surface, DEAD_PANE_SCREEN_LINES);
+      } catch {}
+      const match = markerRe ? screen.match(markerRe) : null;
+      if (match) return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
+      // tmux prints its exit notice on the pane's bottom row, a screenful of blank lines below the output.
+      const output = screen
+        .split("\n")
+        .filter((line) => line.trim() !== "")
+        .slice(-DEAD_PANE_REPORT_LINES)
+        .join("\n");
+      return {
+        reason: "pane-dead",
+        exitCode: 1,
+        errorMessage:
+          `Subagent pane ${surface} exited before the subagent signalled completion.` +
+          (output ? `\n\nLast pane output:\n${output}` : ""),
+      };
     } else {
       unknownChecks = 0;
       if (++missingChecks >= 2) {

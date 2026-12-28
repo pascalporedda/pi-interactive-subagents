@@ -12,7 +12,9 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import type { PaneState, SurfaceInfo } from "./terminal.ts";
+import { basename } from "node:path";
+import { scriptCommand } from "./launch.ts";
+import type { SurfaceInfo, PaneState } from "./terminal.ts";
 import {
   decidePlacement,
   isRootOrchestrator,
@@ -24,23 +26,22 @@ const execFileAsync = promisify(execFile);
 
 // ── Availability ──
 
-const commandAvailability = new Map<string, boolean>();
+let tmuxBinary: string | null | undefined;
 
-function hasCommand(command: string): boolean {
-  if (commandAvailability.has(command)) {
-    return commandAvailability.get(command)!;
+/** Absolute path of the tmux binary, or null when it is not on PATH. */
+function tmuxPath(): string | null {
+  if (tmuxBinary === undefined) {
+    try {
+      tmuxBinary =
+        execFileSync("sh", ["-c", "command -v tmux"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim() || null;
+    } catch {
+      tmuxBinary = null;
+    }
   }
-
-  let available = false;
-  try {
-    execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
-    available = true;
-  } catch {
-    available = false;
-  }
-
-  commandAvailability.set(command, available);
-  return available;
+  return tmuxBinary;
 }
 
 /**
@@ -48,7 +49,7 @@ function hasCommand(command: string): boolean {
  * `TMUX` is set by tmux in every process it spawns (shell or pane).
  */
 export function isTmuxAvailable(): boolean {
-  return !!process.env.TMUX && hasCommand("tmux");
+  return !!process.env.TMUX && tmuxPath() !== null;
 }
 
 export function isMuxAvailable(): boolean {
@@ -59,10 +60,13 @@ export function muxSetupHint(): string {
   return "Start pi inside tmux (`tmux new -A -s pi 'pi'`).";
 }
 
-function requireTmux(): void {
-  if (!isTmuxAvailable()) {
+/** Returns the tmux binary path. */
+function requireTmux(): string {
+  const path = process.env.TMUX ? tmuxPath() : null;
+  if (!path) {
     throw new Error(`tmux is required for subagents. ${muxSetupHint()}`);
   }
+  return path;
 }
 
 // ── Pane layout & placement ──
@@ -118,14 +122,19 @@ function layoutForWindow(windowId: string): string {
 /** Explicit existence check. `display-message -t <dead pane>` exits 0 with empty output on tmux 3.8, so list all panes instead. */
 export function paneState(pane: string): PaneState {
   try {
-    return tmux(["list-panes", "-a", "-F", "#{pane_id}"]).split("\n").includes(pane) ? "present" : "absent";
+    const row = tmux(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"])
+      .split("\n")
+      .find((line) => line.startsWith(`${pane} `));
+    if (!row) return "absent";
+    return row.endsWith(" 1") ? "dead" : "present";
   } catch {
     return "unknown";
   }
 }
 
 export function paneExists(pane: string): boolean {
-  return paneState(pane) === "present";
+  const state = paneState(pane);
+  return state === "present" || state === "dead";
 }
 
 /** `display-message -p [-t target] <format>`; throws on tmux errors. */
@@ -164,10 +173,34 @@ function tagPane(pane: string): void {
   } catch {}
 }
 
-function splitInto(target: string, horizontal: boolean, cwd: string): string {
+/**
+ * Runs as the new pane's first process: turns on pane retention before
+ * anything that can fail, then becomes the real command. Retention is set
+ * from inside the pane because a pane that exits right after creation is
+ * gone before a second tmux call from outside can reach it.
+ */
+const RETAIN_THEN_EXEC = '"$1" set-option -p -t "$TMUX_PANE" remain-on-exit on; shift; exec "$@"';
+
+/**
+ * Command that runs `scriptPath` as the pane's own process, or null when the
+ * session needs the typed launch. Only sessions that start a plain zsh
+ * qualify: `-ilc` loads the login and interactive startup files without a
+ * prompt to type at.
+ */
+function directLaunchCommand(tmuxBin: string, sessionId: string, scriptPath: string): string[] | null {
+  const option = (name: string) => tmux(["show-options", "-Av", "-t", sessionId, name]);
+  const shell = option("default-shell");
+  if (basename(shell) !== "zsh" || option("default-command") !== "") return null;
+  return [
+    "sh", "-c", RETAIN_THEN_EXEC, "pi-subagent", tmuxBin,
+    shell, "-ilc", 'exec bash "$1"', "pi-subagent", scriptPath,
+  ];
+}
+
+function splitInto(target: string, horizontal: boolean, cwd: string, command: string[]): string {
   const args = ["split-window", "-d"];
   if (horizontal) args.push("-h");
-  args.push("-t", target, "-c", cwd, "-P", "-F", "#{pane_id}");
+  args.push("-t", target, "-c", cwd, "-P", "-F", "#{pane_id}", ...command);
   const pane = tmux(args);
   if (!pane.startsWith("%")) throw new Error(`Unexpected tmux split-window output: ${pane}`);
   return pane;
@@ -181,13 +214,18 @@ function windowName(windowId: string): string {
   }
 }
 
-function newOverflowWindow(sessionId: string, rootPane: string, cwd: string): SurfaceInfo {
+function newOverflowWindow(
+  sessionId: string,
+  rootPane: string,
+  cwd: string,
+  command: string[],
+): Omit<SurfaceInfo, "launched"> {
   const names = tmux(["list-windows", "-t", sessionId, "-F", "#{window_name}"]).split("\n");
   const name = nextOverflowWindowName(names);
   // -d: never steal focus. -n disables automatic-rename for this window.
   const out = tmux([
     "new-window", "-d", "-t", `${sessionId}:`, "-n", name, "-c", cwd,
-    "-P", "-F", "#{pane_id}\t#{window_id}",
+    "-P", "-F", "#{pane_id}\t#{window_id}", ...command,
   ]);
   const [pane, windowId] = out.split("\t");
   if (!pane?.startsWith("%") || !windowId) throw new Error(`Unexpected tmux new-window output: ${out}`);
@@ -209,15 +247,20 @@ function newOverflowWindow(sessionId: string, rootPane: string, cwd: string): Su
  * concurrent spawns are serialized by the JS event loop — no interleaving is
  * possible. Across processes two spawns may race and overshoot a limit by one
  * pane; that is acceptable (layouts still fit, and split failures fall back).
+ *
+ * With `scriptPath`, a zsh session starts that script as the pane's own
+ * process and retains the pane after exit; see `SurfaceInfo.launched`.
  */
 export function createSubagentSurface(
-  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; scriptPath?: string } = {},
 ): SurfaceInfo {
-  requireTmux();
+  const tmuxBin = requireTmux();
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const limits = loadPaneLimits(env);
   const { rootPane, windowId: rootWindow, sessionId } = resolveRoot(env);
+  const command = options.scriptPath ? directLaunchCommand(tmuxBin, sessionId, options.scriptPath) : null;
+  const paneCommand = command ?? [];
 
   const paneRows = tmux(["list-panes", "-s", "-t", sessionId, "-F", `#{window_id}\t#{${PANE_TAG}}`]).split("\n");
   const subagentPanes = new Map<string, number>();
@@ -238,28 +281,51 @@ export function createSubagentSurface(
     overflowWindows,
   });
 
-  let info: SurfaceInfo | null = null;
+  let placed: Omit<SurfaceInfo, "launched"> | null = null;
   if (decision.kind === "parent") {
     try {
-      const pane = splitInto(rootPane, true, cwd);
-      info = { pane, windowId: rootWindow, windowName: windowName(rootWindow), placement: "parent" };
+      const pane = splitInto(rootPane, true, cwd, paneCommand);
+      placed = { pane, windowId: rootWindow, windowName: windowName(rootWindow), placement: "parent" };
     } catch {
       // e.g. "no space for a new pane" — fall back to the overflow pool.
       decision = decidePlacement({ ...limits, isRoot: false, parentWindowSubagentPanes: 0, overflowWindows });
     }
   }
-  if (!info && decision.kind === "overflow") {
+  if (!placed && decision.kind === "overflow") {
     try {
-      const pane = splitInto(decision.windowId, false, cwd);
-      info = { pane, windowId: decision.windowId, windowName: windowName(decision.windowId), placement: "overflow" };
+      const pane = splitInto(decision.windowId, false, cwd, paneCommand);
+      placed = { pane, windowId: decision.windowId, windowName: windowName(decision.windowId), placement: "overflow" };
     } catch {
       // Window full or gone — open a fresh overflow window instead.
     }
   }
-  if (!info) info = newOverflowWindow(sessionId, rootPane, cwd);
+  if (!placed) placed = newOverflowWindow(sessionId, rootPane, cwd, paneCommand);
 
-  tagPane(info.pane);
-  rebalanceWindow(info.windowId, info.placement === "parent" ? PARENT_WINDOW_LAYOUT : OVERFLOW_WINDOW_LAYOUT);
+  tagPane(placed.pane);
+  rebalanceWindow(placed.windowId, placed.placement === "parent" ? PARENT_WINDOW_LAYOUT : OVERFLOW_WINDOW_LAYOUT);
+  return { ...placed, launched: command !== null };
+}
+
+/**
+ * Create a subagent pane running `scriptPath`. Sessions that qualify for the
+ * direct launch start it with the pane; the rest get a shell pane and the
+ * invocation typed in once the shell had `shellReadyDelayMs` to reach a prompt.
+ */
+export async function launchSubagentSurface(
+  scriptPath: string,
+  options: { cwd: string; shellReadyDelayMs: number },
+): Promise<SurfaceInfo> {
+  const info = createSubagentSurface({ cwd: options.cwd, scriptPath });
+  if (info.launched) return info;
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, options.shellReadyDelayMs));
+    sendCommand(info.pane, scriptCommand(scriptPath));
+  } catch (err) {
+    try {
+      closeSurface(info.pane, info.windowId);
+    } catch {}
+    throw err;
+  }
   return info;
 }
 
@@ -347,21 +413,23 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
 
 /**
  * Close a pane. Tolerates an already-gone pane (no throw). Re-balances the
- * window the pane was closed from (window id captured before kill-pane).
+ * window the pane was in; pass `windowId` so that still happens when the pane
+ * is already gone and can no longer be asked for its window.
  */
-export function closeSurface(surface: string): void {
+export function closeSurface(surface: string, windowId?: string): void {
   requireTmux();
-  let windowId = "";
-  try {
-    windowId = tmux(["display-message", "-p", "-t", surface, "#{window_id}"]);
-  } catch {}
-  const layout = windowId ? layoutForWindow(windowId) : PARENT_WINDOW_LAYOUT;
+  let win = windowId ?? "";
+  if (!win) {
+    try {
+      win = tmux(["display-message", "-p", "-t", surface, "#{window_id}"]);
+    } catch {}
+  }
+  const layout = win ? layoutForWindow(win) : PARENT_WINDOW_LAYOUT;
   try {
     tmux(["kill-pane", "-t", surface]);
   } catch (err) {
     if (paneExists(surface)) throw err;
-    return; // already gone
   }
   // If it was the last pane, tmux closed the window too; rebalance is best-effort.
-  if (windowId) rebalanceWindow(windowId, layout);
+  if (win) rebalanceWindow(win, layout);
 }

@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createBackend } from "../../pi-extension/subagents/terminal.ts";
 import { createRexBackend } from "../../pi-extension/subagents/rex.ts";
 import { pollForExit, prepareExitTrailer } from "../../pi-extension/subagents/completion.ts";
-import { sendLongCommand } from "../../pi-extension/subagents/launch.ts";
+import { writeLaunchScript } from "../../pi-extension/subagents/launch.ts";
 
 const available = spawnSync("rex", ["whoami", "--autostart=false", "--json"]).status === 0;
 const rex = (...args: string[]) => JSON.parse(execFileSync("rex", [...args, "--json"], { encoding: "utf8" }));
@@ -60,17 +60,14 @@ it(
     process.env.PI_SUBAGENT_POOL_DIR = dir;
     process.env.REX_BLOCK = full[1].pane;
     const nested = createRexBackend(join(dir, "child"));
-    const child = await nested.createSubagentSurface({ cwd: dir });
+    const scriptPath = join(dir, "test launch.sh");
+    const trailer = prepareExitTrailer(scriptPath);
+    writeLaunchScript(`read -r answer; test "$answer" = 'hello world'${trailer.trailer}`, { scriptPath });
+    const child = await nested.launchSubagentSurface(scriptPath, { cwd: dir, shellReadyDelayMs: 60000 });
+    assert.equal(child.launched, true);
     assert.equal(child.windowId, full[0].windowId);
     assert.equal(child.windowName, "renamed");
     assert.equal(await nested.paneState(child.pane), "present");
-    await sleep(1200);
-    const scriptPath = join(dir, "test launch.sh");
-    const trailer = prepareExitTrailer(scriptPath);
-    await sendLongCommand(nested, child.pane, `read -r answer; test "$answer" = 'hello world'${trailer.trailer}`, {
-      scriptPath,
-      scriptPreamble: "# test",
-    });
     await sleep(400);
     await nested.sendCommand(child.pane, "hello world");
     const done = await pollForExit(child.pane, AbortSignal.timeout(8000), { interval: 100, ...trailer }, nested);
@@ -79,6 +76,14 @@ it(
     for (const { pane } of [...panes, child]) {
       if (pane !== full[0].pane) await backend.closeSurface(pane);
     }
+    assert.equal(windows().windows.length, 1);
+
+    writeLaunchScript("echo direct-rex-failure; exit 7", { scriptPath });
+    const failed = await backend.launchSubagentSurface(scriptPath, { cwd: dir, shellReadyDelayMs: 60000 });
+    const failure = await pollForExit(failed.pane, AbortSignal.timeout(8000), { interval: 100 }, backend);
+    assert.equal(failure.reason, "pane-dead");
+    assert.match(failure.errorMessage ?? "", /direct-rex-failure/);
+    await backend.closeSurface(failed.pane);
     assert.equal(windows().windows.length, 1);
 
     // The user's own split is not available to the allocator, even with free slots.

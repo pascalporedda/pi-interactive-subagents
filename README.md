@@ -48,11 +48,15 @@ export PI_SUBAGENT_MAX_PARENT_PANES=0       # 0 = always use overflow windows
 export PI_SUBAGENT_MAX_PANES_PER_WINDOW=6
 ```
 
-### Completion on both terminals
+### Launch and completion on both terminals
 
 Completion is detected via a per-launch done file (`<artifacts>/subagent-scripts/<name>-<id>.done`, written by the launch script with the exit code), with a per-launch nonce screen marker as fallback. If a subagent's pane is killed or closed, the orchestrator receives an error result (including the last assistant message) instead of waiting forever. The same happens if the terminal server stays unreachable for 30 consecutive checks (`tmux-unreachable` or `rex-unreachable`). Brief outages are ignored.
 
-If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
+Rex starts the launch script directly in each new tab or split with `--interactive --keep-open`. tmux starts it through `zsh -ilc` when `default-shell` is zsh and `default-command` is empty. Direct launches load shell startup files and bypass the prompt, so they avoid shell history and the startup delay. Setup that runs at the first prompt, such as some direnv configurations, may not run.
+
+Both direct launch paths retain the pane until Pi reads its final output and closes it. If the process exits without signalling completion, the `pane-dead` error includes its last output.
+
+Other tmux shells and sessions with a custom `default-command` use a typed launch. A leading space keeps the command out of zsh history when `HIST_IGNORE_SPACE` is enabled. If a slow shell drops the launch command, increase the delay.
 
 ```bash
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500

@@ -56,42 +56,48 @@ export function createRexBackend(artifactDir: string, run = rex): TerminalBacken
   const closeSurface = async (pane: string) => {
     await run("block", "close", id(pane, "block"));
   };
+  function create({ cwd }: { cwd: string }, scriptPath?: string) {
+    const existing = new Set<string>();
+    return allocateRexPane({
+      dir: poolDir,
+      root: rootPane,
+      limit: loadPaneLimits().maxPanesPerWindow,
+      async inspect() {
+        const snapshot = parseWindows(await run("window", "ls", "-s", rootPane, "--json"), rootPane);
+        for (const tab of snapshot.tabs) for (const pane of tab.panes) existing.add(pane);
+        session = snapshot.session;
+        return snapshot;
+      },
+      async open(sessionId, windowName, tab) {
+        // Split the first pair side by side, then split each column below.
+        const count = tab?.panes.length ?? 0;
+        const command = tab
+          ? ["split", "-b", tab.panes[(count - 1) % 2], count === 1 ? "--split=right" : "--split=below"]
+          : ["window", "new", windowName];
+        // Rex starts the script with the pane. Keep the final screen until the watcher reads it.
+        const launch = scriptPath ? ["--interactive", "--keep-open", "--", "bash", scriptPath] : [];
+        const response = JSON.parse(
+          await run(...command, "-s", sessionId, "-c", cwd, "--focus=false", "--json", ...launch),
+        );
+        const pane = id(response.block_ids?.[0], "block");
+        if (existing.has(pane)) throw new Error("Rex did not return a new pane");
+        try {
+          const windowId = tab?.id ?? id(response.window_id, "window");
+          return { pane, windowId, windowName, placement: "overflow", launched: !!scriptPath };
+        } catch (error) {
+          await closeSurface(pane).catch(() => {});
+          throw error;
+        }
+      },
+      close: closeSurface,
+    });
+  }
   return {
     kind: "rex",
     rootPane,
     poolDir,
-    createSubagentSurface({ cwd }) {
-      const existing = new Set<string>();
-      return allocateRexPane({
-        dir: poolDir,
-        root: rootPane,
-        limit: loadPaneLimits().maxPanesPerWindow,
-        async inspect() {
-          const snapshot = parseWindows(await run("window", "ls", "-s", rootPane, "--json"), rootPane);
-          for (const tab of snapshot.tabs) for (const pane of tab.panes) existing.add(pane);
-          session = snapshot.session;
-          return snapshot;
-        },
-        async open(sessionId, windowName, tab) {
-          // Split the first pair side by side, then split each column below.
-          const count = tab?.panes.length ?? 0;
-          const command = tab
-            ? ["split", "-b", tab.panes[(count - 1) % 2], count === 1 ? "--split=right" : "--split=below"]
-            : ["window", "new", windowName];
-          const response = JSON.parse(await run(...command, "-s", sessionId, "-c", cwd, "--focus=false", "--json"));
-          const pane = id(response.block_ids?.[0], "block");
-          if (existing.has(pane)) throw new Error("Rex did not return a new pane");
-          try {
-            const windowId = tab?.id ?? id(response.window_id, "window");
-            return { pane, windowId, windowName, placement: "overflow" };
-          } catch (error) {
-            await closeSurface(pane).catch(() => {});
-            throw error;
-          }
-        },
-        close: closeSurface,
-      });
-    },
+    createSubagentSurface: create,
+    launchSubagentSurface: (scriptPath, options) => create(options, scriptPath),
     async sendCommand(pane, text) {
       await run("send", "-b", id(pane, "block"), "--", text);
       await run("send-key", "-b", pane, "enter");
@@ -102,9 +108,17 @@ export function createRexBackend(artifactDir: string, run = rex): TerminalBacken
     },
     async paneState(pane) {
       try {
+        const process = JSON.parse(await run("block", "call", "-b", id(pane, "block"), "process", "{}"));
+        if (process.last_exit === null) return "present";
+        if (Number.isInteger(process.last_exit?.exit_code)) return "dead";
+        return "unknown";
+      } catch {
+        // A failed process query can mean either a closed pane or a transient CLI failure.
+      }
+      try {
         const data = JSON.parse(await run("block", "ls", "-s", session ?? rootPane, "--json"));
         const blocks = list(data.blocks).map((block) => id(block.block_id, "block"));
-        return blocks.includes(pane) ? "present" : "absent";
+        return blocks.includes(pane) ? "unknown" : "absent";
       } catch {
         return "unknown";
       }

@@ -3047,16 +3047,25 @@ describe("Rex failure handling", () => {
     assert.throws(() => parseWindows('{"session_id":"session:x","windows":[{}]}', "block:root"), /window ID/);
   });
 
+  it("recovers a completion marker from a retained pane", async () => {
+    const result = await pollForExit("block:test", AbortSignal.timeout(1000), { interval: 1, doneNonce: "nretained" }, {
+      kind: "rex",
+      paneState: async () => "dead",
+      readScreen: async () => "output\n__SUBAGENT_DONE_nretained_12__\n",
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 12 });
+  });
+
   it("distinguishes malformed responses and CLI failures from confirmed closure", async t => {
     const saved = process.env;
     process.env = { ...saved, REX_BLOCK: "block:root", PI_SUBAGENT_ROOT_PANE: "block:root" };
     t.after(() => { process.env = saved; });
-    const output = ["{}", "bad json", '{"blocks":[{"block_id":"block:test"}]}', '{"blocks":[]}'];
+    const output = ["{}", "bad json", "{}", '{"last_exit":null}', '{"last_exit":{"exit_code":1}}', "bad json", '{"blocks":[]}'];
     const backend = createRexBackend(tmpdir(), async () => {
       if (!output.length) throw new Error("timeout");
       return output.shift()!;
     });
-    for (const expected of ["unknown", "unknown", "present", "absent", "unknown"]) {
+    for (const expected of ["unknown", "unknown", "present", "dead", "absent", "unknown"]) {
       assert.equal(await backend.paneState("block:test"), expected);
     }
     const result = await pollForExit("block:test", AbortSignal.timeout(3000), { interval: 1 }, backend);

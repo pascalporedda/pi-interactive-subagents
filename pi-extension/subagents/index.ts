@@ -15,9 +15,9 @@ import {
   rmSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { createBackend, describeSurface, type SurfaceInfo, type TerminalBackend } from "./terminal.ts";
+import { createBackend, describeSurface, type TerminalBackend } from "./terminal.ts";
 import { prepareExitTrailer, doneMarkerRegex, pollForExit } from "./completion.ts";
-import { sendLongCommand, shellEscape } from "./launch.ts";
+import { writeLaunchScript, shellEscape } from "./launch.ts";
 import { currentDepth } from "./placement.ts";
 
 import {
@@ -26,6 +26,7 @@ import {
   getNewEntries,
   getSessionId,
   readNameRegistry,
+  loadoutSidecarPath,
   readSubagentLoadout,
   registerName,
   resolveNameInRegistry,
@@ -531,7 +532,7 @@ function widgetIcon(kind: StatusSnapshot["kind"]): string {
 }
 
 /**
- * Wait long enough for a freshly created pane to finish shell startup.
+ * Only tmux sessions using the typed fallback need a shell startup delay.
  *
  * Some environments do extra shell-init work before the prompt is ready
  * (for example direnv/devenv), so the delay is configurable for users who hit
@@ -628,6 +629,7 @@ interface SubagentResult {
  * State for a launched (but not yet completed) subagent.
  */
 interface RunningSubagent {
+  windowId: string;
   backend: TerminalBackend;
   id: string;
   name: string;
@@ -1229,32 +1231,79 @@ function terminalEnvironment(backend: TerminalBackend): string[] {
   const values = [
     `PI_SUBAGENT_ROOT_PANE=${shellEscape(backend.rootPane)}`,
     `PI_SUBAGENT_BACKEND=${backend.kind}`,
+    backend.kind === "rex" ? 'PI_SUBAGENT_SURFACE="$REX_BLOCK"' : 'PI_SUBAGENT_SURFACE="$TMUX_PANE"',
   ];
   if (backend.poolDir) values.push(`PI_SUBAGENT_POOL_DIR=${shellEscape(backend.poolDir)}`);
   return values;
 }
 
-/** Close a newly allocated pane if launch fails before the watcher takes ownership. */
-async function launchInPane<T>(
-  backend: TerminalBackend,
-  cwd: string,
-  launch: (surface: SurfaceInfo) => Promise<T>,
-): Promise<T> {
-  const created = await backend.createSubagentSurface({ cwd });
+/** The RunningSubagent fields that come from starting its launch script. */
+type StartedLaunch = Pick<
+  RunningSubagent,
+  "surface" | "windowId" | "launchScriptFile" | "doneFile" | "doneNonce" | "location"
+>;
+
+/**
+ * Write `command` plus its exit trailer to `scriptPath` and start it in a new
+ * subagent pane. A script that never started is removed again.
+ */
+async function startLaunchScript(backend: TerminalBackend, options: {
+  scriptPath: string;
+  command: string;
+  title: string;
+  notes?: string[];
+  cwd: string;
+}): Promise<StartedLaunch> {
+  const { scriptPath } = options;
+  const { doneNonce, doneFile, trailer } = prepareExitTrailer(scriptPath);
+  writeLaunchScript(`${options.command}${trailer}`, {
+    scriptPath,
+    scriptPreamble: [
+      `# ${options.title}`,
+      `# Generated: ${new Date().toISOString()}`,
+      ...(options.notes ?? []).map((note) => `# ${note}`),
+    ].join("\n"),
+  });
   try {
-    await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-    return await launch(created);
-  } catch (error) {
-    await safeCloseSurface(backend, created.pane);
-    throw error;
+    const created = await backend.launchSubagentSurface(scriptPath, {
+      cwd: options.cwd,
+      shellReadyDelayMs: getShellReadyDelayMs(),
+    });
+    return {
+      surface: created.pane,
+      windowId: created.windowId,
+      launchScriptFile: scriptPath,
+      doneFile,
+      doneNonce,
+      location: describeSurface(created, backend.kind),
+    };
+  } catch (err) {
+    rmSync(scriptPath, { force: true });
+    throw err;
   }
 }
 
+/** Launch a subagent. A launch that fails takes the session files it wrote with it, so no orphan session is left to resume. */
 async function launchSubagent(
   params: typeof SubagentParams.static & { name: string },
   ctx: ExtensionContext,
   backend: TerminalBackend,
-  created: SurfaceInfo,
+): Promise<RunningSubagent> {
+  const sessionFiles: string[] = [];
+  try {
+    return await writeAndStartSubagent(params, ctx, backend, sessionFiles);
+  } catch (err) {
+    for (const file of sessionFiles) rmSync(file, { force: true });
+    throw err;
+  }
+}
+
+/** `sessionFiles` collects the session files written here, for launchSubagent to remove on failure. */
+async function writeAndStartSubagent(
+  params: typeof SubagentParams.static & { name: string },
+  ctx: ExtensionContext,
+  backend: TerminalBackend,
+  sessionFiles: string[],
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const id = Math.random().toString(16).slice(2, 10);
@@ -1287,8 +1336,6 @@ async function launchSubagent(
   ].join("-");
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
 
-  const surface = created.pane;
-  const location = describeSurface(created, backend.kind);
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
 
   if (launchBehavior.seededSessionMode) {
@@ -1298,6 +1345,7 @@ async function launchSubagent(
       childSessionFile: subagentSessionFile,
       childCwd: targetCwdForSession,
     });
+    sessionFiles.push(subagentSessionFile);
   }
 
   const activityFile = getSubagentActivityFile(artifactDir, id);
@@ -1352,34 +1400,24 @@ async function launchSubagent(
 
     const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
-    const launchScriptFile = join(artifactDir, "subagent-scripts", `${slugifyName(params.name, "subagent")}-${id}.sh`);
-    const { doneNonce, doneFile, trailer } = prepareExitTrailer(launchScriptFile);
-    const command = `${cdPrefix}${cmdParts.join(" ")}${trailer}`;
-
-    await sendLongCommand(backend, surface, command, {
-      scriptPath: launchScriptFile,
-      scriptPreamble: [
-        `# Claude Code subagent launch script for ${params.name}`,
-        `# Generated: ${new Date().toISOString()}`,
-        `# Surface: ${surface}`,
-      ].join("\n"),
+    const started = await startLaunchScript(backend, {
+      scriptPath: join(artifactDir, "subagent-scripts", `${slugifyName(params.name, "subagent")}-${id}.sh`),
+      command: `${cdPrefix}${cmdParts.join(" ")}`,
+      title: `Claude Code subagent launch script for ${params.name}`,
+      cwd: ctx.cwd,
     });
 
     const running: RunningSubagent = {
       backend,
+      ...started,
       id,
       name: params.name,
       task: params.task,
       agent: params.agent,
-      surface,
       startTime,
       sessionFile: subagentSessionFile,
-      launchScriptFile,
       cli: "claude",
       sentinelFile,
-      doneFile,
-      doneNonce,
-      location,
       interactive: effectiveInteractive,
       statusState: createStatusState({
         source: "claude",
@@ -1435,6 +1473,7 @@ async function launchSubagent(
     agentDir: resolvedAgentDir,
   };
   writeSubagentLoadout(subagentSessionFile, loadout);
+  sessionFiles.push(loadoutSidecarPath(subagentSessionFile));
 
   // Apply model, identity, and the default-deny tool/extension restriction via
   // the shared helper (same code path resume uses — they can't drift).
@@ -1460,7 +1499,6 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(subagentSessionFile)}`);
   envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-  envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
   envParts.push(...terminalEnvironment(backend));
   // Depth for nested-spawn detection (bash-guard branches on this): the child
   // is always at least one level deeper than this process.
@@ -1502,34 +1540,24 @@ async function launchSubagent(
   // This was already computed above so session placement, PI_CODING_AGENT_DIR, and cd agree.
   const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
-  const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const launchScriptFile = join(artifactDir, "subagent-scripts", `${slugifyName(params.name, "subagent")}-${id}.sh`);
-  const { doneNonce, doneFile, trailer } = prepareExitTrailer(launchScriptFile);
-  const command = `${piCommand}${trailer}`;
-  await sendLongCommand(backend, surface, command, {
-    scriptPath: launchScriptFile,
-    scriptPreamble: [
-      `# Subagent launch script for ${params.name}`,
-      `# Generated: ${new Date().toISOString()}`,
-      `# Session: ${subagentSessionFile}`,
-      `# Surface: ${surface}`,
-    ].join("\n"),
+  const started = await startLaunchScript(backend, {
+    scriptPath: join(artifactDir, "subagent-scripts", `${slugifyName(params.name, "subagent")}-${id}.sh`),
+    command: cdPrefix + envPrefix + parts.join(" "),
+    title: `Subagent launch script for ${params.name}`,
+    notes: [`Session: ${subagentSessionFile}`],
+    cwd: ctx.cwd,
   });
 
   const running: RunningSubagent = {
     backend,
+    ...started,
     id,
     name: params.name,
     task: params.task,
     agent: params.agent,
-    surface,
     startTime,
     sessionFile: subagentSessionFile,
-    launchScriptFile,
     activityFile,
-    doneFile,
-    doneNonce,
-    location,
     interactive: effectiveInteractive,
     statusState: createStatusState({
       source: "pi",
@@ -1610,9 +1638,9 @@ function deliverPendingQuestion(running: RunningSubagent): void {
 }
 
 /** Pane cleanup must never flip a successful result into a failure. */
-async function safeCloseSurface(backend: TerminalBackend, surface: string): Promise<void> {
+async function safeCloseSurface(running: RunningSubagent): Promise<void> {
   try {
-    await backend.closeSurface(surface);
+    await running.backend.closeSurface(running.surface, running.windowId);
   } catch {}
 }
 
@@ -1639,9 +1667,9 @@ async function watchSubagent(
     if (running.doneFile) rmSync(running.doneFile, { force: true });
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
-    if (result.reason === "pane-gone" || result.reason === "tmux-unreachable" || result.reason === "rex-unreachable") {
-      // Pane was killed/closed (or the terminal stopped answering) without a completion signal: report an error
-      // (with whatever the agent last said) instead of waiting forever.
+    if (result.reason === "pane-dead" || result.reason === "pane-gone" ||
+        result.reason === "tmux-unreachable" || result.reason === "rex-unreachable") {
+      if (result.reason === "pane-dead" || result.reason === "pane-gone") await safeCloseSurface(running);
       runningSubagents.delete(running.id);
       const lastMessage =
         running.cli !== "claude" && existsSync(sessionFile)
@@ -1691,7 +1719,7 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      await safeCloseSurface(running.backend, surface);
+      await safeCloseSurface(running);
       runningSubagents.delete(running.id);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
@@ -1719,7 +1747,7 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    await safeCloseSurface(running.backend, surface);
+    await safeCloseSurface(running);
     runningSubagents.delete(running.id);
 
     return {
@@ -1734,7 +1762,7 @@ async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
-    await safeCloseSurface(running.backend, surface);
+    await safeCloseSurface(running);
     runningSubagents.delete(running.id);
 
     if (signal.aborted) {
@@ -1920,9 +1948,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         try {
           const backend = terminal ??= createBackend(parentArtifactDir);
           const launchParams = { ...params, name };
-          running = await launchInPane(backend, ctx.cwd, created =>
-            launchSubagent(launchParams, ctx, backend, created),
-          );
+          running = await launchSubagent(launchParams, ctx, backend);
         } finally {
           if (reservedName) reservedNames.delete(reservedName);
         }
@@ -2335,42 +2361,24 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           "subagent-scripts",
           `${slugifyName(name, "resume")}-resume-${Date.now()}.sh`,
         );
-        const {
-          doneNonce: resumeDoneNonce,
-          doneFile: resumeDoneFile,
-          trailer: resumeTrailer,
-        } = prepareExitTrailer(launchScriptFile);
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${resumeTrailer}`;
-        const createdSurface = await launchInPane(backend, ctx.cwd, async created => {
-          const surface = created.pane;
-          await sendLongCommand(backend, surface, command, {
-            scriptPath: launchScriptFile,
-            scriptPreamble: [
-              `# Subagent resume script for ${name}`,
-              `# Generated: ${new Date().toISOString()}`,
-              `# Session: ${sessionPath}`,
-              `# Surface: ${surface}`,
-              ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-            ].join("\n"),
-          });
-          return created;
+        const started = await startLaunchScript(backend, {
+          scriptPath: launchScriptFile,
+          command: `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}`,
+          title: `Subagent resume script for ${name}`,
+          notes: [`Session: ${sessionPath}`, ...(resumeMsgFile ? [`Resume message file: ${resumeMsgFile}`] : [])],
+          cwd: ctx.cwd,
         });
-        const surface = createdSurface.pane;
 
         // Register as a running subagent for widget tracking
         const running: RunningSubagent = {
           backend,
+          ...started,
           id,
           name,
           task: message,
-          surface,
           startTime,
           sessionFile: sessionPath,
-          launchScriptFile,
           activityFile,
-          doneFile: resumeDoneFile,
-          doneNonce: resumeDoneNonce,
-          location: describeSurface(createdSurface, backend.kind),
           interactive,
           statusState: createStatusState({
             source: "pi",

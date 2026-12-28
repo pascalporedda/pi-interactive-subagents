@@ -9,6 +9,8 @@ export interface SurfaceInfo {
   windowName: string;
   /** "parent" = split beside the root orchestrator; "overflow" = background pool window. */
   placement: "parent" | "overflow";
+  /** Whether the script started at pane creation. */
+  launched: boolean;
 }
 
 /** Short human description of where a subagent landed. */
@@ -20,7 +22,7 @@ export function describeSurface(info: SurfaceInfo, kind: BackendKind): string {
 }
 
 /** "unknown" = the backend could not be queried (server hiccup); callers must not treat it as gone. */
-export type PaneState = "present" | "absent" | "unknown";
+export type PaneState = "present" | "dead" | "absent" | "unknown";
 
 export type BackendKind = "tmux" | "rex";
 
@@ -29,10 +31,11 @@ export interface TerminalBackend {
   rootPane: string;
   poolDir?: string;
   createSubagentSurface(options: { cwd: string }): Promise<SurfaceInfo>;
+  launchSubagentSurface(scriptPath: string, options: { cwd: string; shellReadyDelayMs: number }): Promise<SurfaceInfo>;
   sendCommand(pane: string, text: string): Promise<void>;
   readScreen(pane: string, lines: number): Promise<string>;
   paneState(pane: string): PaneState | Promise<PaneState>;
-  closeSurface(pane: string): Promise<void>;
+  closeSurface(pane: string, windowId?: string): Promise<void>;
 }
 
 export function selectBackend(setting: unknown, env: NodeJS.ProcessEnv): BackendKind {
@@ -60,9 +63,10 @@ export function createBackend(artifactDir: string): TerminalBackend {
     kind,
     rootPane,
     createSubagentSurface: async (options) => tmux.createSubagentSurface(options),
+    launchSubagentSurface: tmux.launchSubagentSurface,
     sendCommand: async (pane, text) => tmux.sendCommand(pane, text),
     readScreen: tmux.readScreenAsync,
     paneState: tmux.paneState,
-    closeSurface: async (pane) => tmux.closeSurface(pane),
+    closeSurface: async (pane, windowId) => tmux.closeSurface(pane, windowId),
   };
 }
