@@ -8,7 +8,7 @@
  * - Poll for file creation and screen output
  * - Clean up panes and temp files after tests
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
@@ -23,16 +23,26 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import {
-  isMuxAvailable,
+  isTmuxAvailable,
   createSurface,
   createSurfaceSplit,
   sendCommand,
-  sendLongCommand,
   readScreen,
   readScreenAsync,
   closeSurface,
-  shellEscape,
 } from "../../pi-extension/subagents/tmux.ts";
+import { shellEscape, writeLaunchScript, scriptCommand } from "../../pi-extension/subagents/launch.ts";
+
+function sendLongCommand(surface: string, command: string, scriptPath = join(mkdtempSync(join(tmpdir(), "pi-cmd-")), "cmd.sh")) {
+  writeLaunchScript(scriptPath, command);
+  sendCommand(surface, scriptCommand(scriptPath));
+}
+
+/** True when a Rex server answers without being autostarted. */
+export const rexAvailable = spawnSync("rex", ["whoami", "--autostart=false", "--json"]).status === 0;
+
+/** Run a Rex CLI command and parse its JSON output. */
+export const rexJson = (...args: string[]) => JSON.parse(execFileSync("rex", [...args, "--json"], { encoding: "utf8" }));
 
 // Re-export tmux primitives for tests
 export {
@@ -67,8 +77,8 @@ const EXTENSION_SOURCE = join(PROJECT_ROOT, "pi-extension", "subagents", "index.
 
 // ── Configuration ──
 
-/** Model used for integration tests. Override with PI_TEST_MODEL env var. */
-export const TEST_MODEL = process.env.PI_TEST_MODEL ?? "google-vertex/gemini-4-neon";
+/** Use the same model for parent Pi sessions and test agents. */
+export const TEST_MODEL = "openai/gpt-6.2-sol";
 
 /** Per-test timeout in ms. Override with PI_TEST_TIMEOUT env var. */
 export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
@@ -80,7 +90,7 @@ export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
  * Returns ["tmux"] or [].
  */
 export function getAvailableBackends(): string[] {
-  return isMuxAvailable() ? ["tmux"] : [];
+  return isTmuxAvailable() ? ["tmux"] : [];
 }
 
 export function focusSurface(surface: string): void {
@@ -206,9 +216,8 @@ export function startPi(
   surface: string,
   testDir: string,
   task: string,
-  opts?: { model?: string; extraArgs?: string },
+  opts?: { extraArgs?: string },
 ): void {
-  const model = opts?.model ?? TEST_MODEL;
   const extra = opts?.extraArgs ?? "";
 
   // Force pi to load the working-tree extension (not an installed pi-package
@@ -220,16 +229,14 @@ export function startPi(
     `pi`,
     `-ne`,
     `-e ${shellEscape(EXTENSION_SOURCE)}`,
-    `--model ${shellEscape(model)}`,
+    `--model ${shellEscape(TEST_MODEL)}`,
     extra,
     shellEscape(task),
   ]
     .filter(Boolean)
     .join(" ");
 
-  sendLongCommand(surface, `${cmd}; echo '__TEST_DONE_'$?'__'`, {
-    scriptPath: join(testDir, `test-launch-${Date.now()}.sh`),
-  });
+  sendLongCommand(surface, `${cmd}; echo '__TEST_DONE_'$?'__'`, join(testDir, `test-launch-${Date.now()}.sh`));
 }
 
 // ── Polling helpers ──

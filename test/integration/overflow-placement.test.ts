@@ -13,12 +13,18 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   createSubagentSurface,
+  launchSubagentSurface,
   closeSurface,
   paneExists,
-  pollForExit,
+  paneState,
+  readScreenAsync,
   sendCommand,
-  buildExitTrailer,
 } from "../../pi-extension/subagents/tmux.ts";
+
+import { writeLaunchScript } from "../../pi-extension/subagents/launch.ts";
+import { buildExitTrailer, pollForExit } from "../../pi-extension/subagents/completion.ts";
+
+const deps = { kind: "tmux" as const, paneState: async (pane: string) => paneState(pane), readScreen: readScreenAsync };
 
 const SOCKET = `pi-test-overflow-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
 let hasTmux = true;
@@ -110,15 +116,40 @@ describe("overflow placement (isolated tmux server)", { skip: !hasTmux }, () => 
     const a = createSubagentSurface({ cwd: dir });
     await new Promise((r) => setTimeout(r, 500));
     sendCommand(a.pane, `(exit 4)${buildExitTrailer("ntest", doneFile)}`);
-    const done = await pollForExit(a.pane, new AbortController().signal, { interval: 100, doneFile, doneNonce: "ntest" });
+    const done = await pollForExit(a.pane, new AbortController().signal, { interval: 100, doneFile, doneNonce: "ntest" }, deps);
     assert.deepEqual(done, { reason: "sentinel", exitCode: 4 });
     assert.equal(existsSync(doneFile), false);
 
     const b = createSubagentSurface({ cwd: dir });
     sendCommand(b.pane, `sleep 30${buildExitTrailer("ntest2", join(dir, "y.done"))}`);
     setTimeout(() => iso("kill-pane", "-t", b.pane), 300);
-    const gone = await pollForExit(b.pane, new AbortController().signal, { interval: 100, doneFile: join(dir, "y.done"), doneNonce: "ntest2" });
+    const gone = await pollForExit(b.pane, new AbortController().signal, { interval: 100, doneFile: join(dir, "y.done"), doneNonce: "ntest2" }, deps);
     assert.equal(gone.reason, "pane-gone");
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("retains a failed direct launch and falls back for custom shell commands", async t => {
+    const dir = mkdtempSync(join(tmpdir(), "tmux direct 'test-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const scriptPath = join(dir, "launch script.sh");
+    const zsh = execFileSync("sh", ["-c", "command -v zsh || true"], { encoding: "utf8" }).trim();
+    if (!zsh) return t.skip("zsh is required for tmux direct launch");
+    iso("set-option", "-t", "t", "default-shell", zsh);
+    writeLaunchScript(scriptPath, "echo early-tmux-exit; exit 7");
+    const direct = await launchSubagentSurface(scriptPath, { cwd: dir, shellReadyDelayMs: 1000 });
+    assert.equal(direct.launched, true);
+    const failure = await pollForExit(direct.pane, AbortSignal.timeout(8000), { interval: 100 }, deps);
+    assert.equal(failure.reason, "pane-dead");
+    assert.match(failure.errorMessage ?? "", /early-tmux-exit/);
+    closeSurface(direct.pane, direct.windowId);
+
+    iso("set-option", "-t", "t", "default-command", "exec /bin/sh");
+    const doneFile = join(dir, "fallback.done");
+    writeLaunchScript(scriptPath, "true" + buildExitTrailer("nfallback", doneFile));
+    const typed = await launchSubagentSurface(scriptPath, { cwd: dir, shellReadyDelayMs: 500 });
+    assert.equal(typed.launched, false);
+    const result = await pollForExit(typed.pane, AbortSignal.timeout(8000), { interval: 100, doneFile }, deps);
+    assert.equal(result.exitCode, 0);
+    closeSurface(typed.pane, typed.windowId);
   });
 });

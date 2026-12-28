@@ -1,11 +1,10 @@
 ---
 name: test-ping
-description: Integration test agent — calls caller_ping instead of completing task
-model: google-vertex/gemini-4-neon
-tools: read, bash
-spawning: false
-disable-model-invocation: true
+description: Asks the parent a question during the integration test
+model: openai/gpt-6.2-sol
+tools: read
+system-prompt: append
+auto-exit: true
 ---
 
-You are a test agent. When given ANY task, you must call the caller_ping tool with the message set to "PING: " followed by the task text you received.
-Do NOT complete the task yourself. Do NOT use any other tools. ONLY call caller_ping.
+On your first turn call ask_question with the exact question "Which color should the marker use?" and wait. Once the parent answers, reply with the color and finish.

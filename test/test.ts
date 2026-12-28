@@ -30,7 +30,10 @@ import {
   summarizeSessionStats,
 } from "../pi-extension/subagents/session.ts";
 
-import { shellEscape } from "../pi-extension/subagents/tmux.ts";
+import { shellEscape } from "../pi-extension/subagents/launch.ts";
+import { resolveRoot } from "../pi-extension/subagents/tmux.ts";
+import { selectBackend, type PaneState } from "../pi-extension/subagents/terminal.ts";
+import { createRexBackend, parseWindows } from "../pi-extension/subagents/rex.ts";
 import {
   advanceStatusState,
   capStatusLines,
@@ -59,16 +62,14 @@ import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import gitReadonlyExtension, { formatGitOutput, validateGitArgs } from "../pi-extension/subagents/tools/git-readonly.ts";
 import { execFileSync } from "node:child_process";
 import {
-  __pollForExitTest__,
+  interpretExitSidecar,
   pollForExit,
   buildExitTrailer,
   doneMarkerRegex,
   doneFileForScript,
   generateDoneNonce,
-  resolveRoot,
-  TMUX_UNREACHABLE_CHECKS,
-  type PaneState,
-} from "../pi-extension/subagents/tmux.ts";
+  UNREACHABLE_CHECKS,
+} from "../pi-extension/subagents/completion.ts";
 import {
   decidePlacement,
   nextOverflowWindowName,
@@ -1095,7 +1096,7 @@ describe("subagent discovery", () => {
         "lineage-mode-test-agent",
         [
           "name: lineage-mode-test-agent",
-          "model: google-vertex/test-lineage",
+          "model: openai/gpt-6.2-sol",
           "session-mode: lineage-only",
         ].join("\n"),
       );
@@ -1113,7 +1114,7 @@ describe("subagent discovery", () => {
         "interactive-true-test-agent",
         [
           "name: interactive-true-test-agent",
-          "model: google-vertex/test-interactive-true",
+          "model: openai/gpt-6.2-sol",
           "interactive: true",
         ].join("\n"),
       );
@@ -1122,7 +1123,7 @@ describe("subagent discovery", () => {
         "interactive-false-test-agent",
         [
           "name: interactive-false-test-agent",
-          "model: google-vertex/test-interactive-false",
+          "model: openai/gpt-6.2-sol",
           "interactive: false",
         ].join("\n"),
       );
@@ -1142,7 +1143,7 @@ describe("subagent discovery", () => {
         "interactive-unset-test-agent",
         [
           "name: interactive-unset-test-agent",
-          "model: google-vertex/test-interactive-unset",
+          "model: openai/gpt-6.2-sol",
         ].join("\n"),
       );
 
@@ -1223,7 +1224,7 @@ describe("subagent discovery", () => {
         "invalid-mode-test-agent",
         [
           "name: invalid-mode-test-agent",
-          "model: google-vertex/test-invalid",
+          "model: openai/gpt-6.2-sol",
           "session-mode: sideways",
         ].join("\n"),
       );
@@ -1329,7 +1330,7 @@ describe("subagent discovery", () => {
       const loadout = {
         agent: "scout",
         toolAllowlist: "read,grep,find,ls",
-        model: "openai/gpt-6.1-sol",
+        model: "openai/gpt-6.2-sol",
         thinking: "low",
         fastExtension: extension,
         systemPromptMode: null,
@@ -1349,7 +1350,7 @@ describe("subagent discovery", () => {
       assert.ok(parts.includes("--no-extensions"));
       assert.ok(parts.includes("--tools"));
       assert.ok(parts.includes(`'${extension}'`));
-      assert.ok(parts.join(" ").includes("openai/gpt-6.1-sol:low"));
+      assert.ok(parts.join(" ").includes("openai/gpt-6.2-sol:low"));
       assert.throws(
         () => testApi.applySandboxToParts([], { ...loadout, fastExtension: join(d, "missing.ts") }, { artifactDir: d, name: "scout" }),
         /Fast-mode extension not found/,
@@ -1409,7 +1410,7 @@ describe("subagent discovery", () => {
         [
           "name: visible-discovery-test-agent",
           "description: Visible test agent",
-          "model: google-vertex/test-visible",
+          "model: openai/gpt-6.2-sol",
         ].join("\n"),
       );
 
@@ -1435,7 +1436,7 @@ describe("subagent discovery", () => {
         [
           "name: hidden-discovery-test-agent",
           "description: Hidden test agent",
-          "model: google-vertex/test-hidden",
+          "model: openai/gpt-6.2-sol",
           "disable-model-invocation: true",
         ].join("\n"),
         "You are the hidden agent.",
@@ -1455,7 +1456,7 @@ describe("subagent discovery", () => {
 
       const loaded = testApi.loadAgentDefaults("hidden-discovery-test-agent");
       assert.ok(loaded, "expected hidden agent to remain directly loadable");
-      assert.equal(loaded.model, "google-vertex/test-hidden");
+      assert.equal(loaded.model, "openai/gpt-6.2-sol");
       assert.equal(loaded.body, "You are the hidden agent.");
       assert.equal(loaded.disableModelInvocation, true);
     });
@@ -1469,7 +1470,7 @@ describe("subagent discovery", () => {
         [
           "name: shadowed-discovery-test-agent",
           "description: Global visible agent",
-          "model: google-vertex/test-global",
+          "model: openai/gpt-6.2-sol",
         ].join("\n"),
         "You are the global visible agent.",
       );
@@ -1479,7 +1480,7 @@ describe("subagent discovery", () => {
         [
           "name: shadowed-discovery-test-agent",
           "description: Project hidden agent",
-          "model: google-vertex/test-project",
+          "model: openai/gpt-6.2-sol",
           "disable-model-invocation: true",
         ].join("\n"),
         "You are the project hidden agent.",
@@ -1499,7 +1500,7 @@ describe("subagent discovery", () => {
 
       const loaded = testApi.loadAgentDefaults("shadowed-discovery-test-agent");
       assert.ok(loaded, "expected project override to remain directly loadable");
-      assert.equal(loaded.model, "google-vertex/test-project");
+      assert.equal(loaded.model, "openai/gpt-6.2-sol");
       assert.equal(loaded.body, "You are the project hidden agent.");
       assert.equal(loaded.disableModelInvocation, true);
     });
@@ -1777,9 +1778,7 @@ describe("subagent-done.ts", () => {
   });
 });
 
-describe("tmux.ts interpretExitSidecar", () => {
-  const { interpretExitSidecar } = __pollForExitTest__;
-
+describe("interpretExitSidecar", () => {
   it("no longer decodes ping payloads (ask_question keeps the session open instead)", () => {
     // ask_question writes a `.ask` signal, not a `.exit` ping sidecar, so an
     // unknown `type: "ping"` payload now falls through to a clean done.
@@ -2153,6 +2152,10 @@ describe("subagent interruption", () => {
     };
   }
 
+  function sendingTo(send: (surface: string, text: string) => void) {
+    return { backend: { kind: "tmux", sendCommand: async (surface: string, text: string) => send(surface, text) } };
+  }
+
   it("registers subagent_message and not the old interrupt/resume tools", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
@@ -2250,34 +2253,34 @@ describe("subagent interruption", () => {
     }
   });
 
-  it("steers a running subagent by typing into its pane (newlines flattened)", () => {
+  it("steers a running subagent by typing into its pane (newlines flattened)", async () => {
     const testApi = (subagentsModule as any).__test__;
     let sentSurface = "";
     let sentText = "";
-    const running = makeRunning();
-
-    const result = testApi.steerSubagent(running, "do this\nthen that", (surface: string, text: string) => {
+    const running = makeRunning(sendingTo((surface, text) => {
       sentSurface = surface;
       sentText = text;
-    });
+    }));
+
+    const result = await testApi.steerSubagent(running, "do this\nthen that");
 
     assert.deepEqual(result, { ok: true });
     assert.equal(sentSurface, "pane-1");
     assert.equal(sentText, "do this then that");
   });
 
-  it("returns an explicit error when steering delivery fails", () => {
+  it("returns an explicit error when steering delivery fails", async () => {
     const testApi = (subagentsModule as any).__test__;
-    const running = makeRunning();
-
-    const result = testApi.steerSubagent(running, "hi", () => {
+    const running = makeRunning(sendingTo(() => {
       throw new Error("mux write failed");
-    });
+    }));
+
+    const result = await testApi.steerSubagent(running, "hi");
 
     assert.match(result.error, /Failed to deliver message/);
   });
 
-  it("delivers a steer message and forces local status waiting", () => {
+  it("delivers a steer message and forces local status waiting", async () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
     let sentSurface = "";
@@ -2300,13 +2303,16 @@ describe("subagent interruption", () => {
     );
 
     try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "keep going" }, (surface: string, text: string) => {
+      runningMap.set("a1", makeRunning({
+        statusState: activeState,
+        ...sendingTo((surface, text) => {
           sentSurface = surface;
           sentText = text;
         }),
+      }));
+
+      const result = await withMockedNow(20_000, () =>
+        testApi.handleSubagentSteer({ name: "Worker", message: "keep going" }),
       );
 
       assert.equal(sentSurface, "pane-1");
@@ -2321,20 +2327,20 @@ describe("subagent interruption", () => {
     }
   });
 
-  it("requires a message when steering", () => {
+  it("requires a message when steering", async () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
     runningMap.clear();
     try {
       runningMap.set("a1", makeRunning());
-      const result = testApi.handleSubagentSteer({ name: "Worker", message: "  " }, () => {});
+      const result = await testApi.handleSubagentSteer({ name: "Worker", message: "  " });
       assert.match(result.content[0].text, /`message` is required/);
     } finally {
       runningMap.clear();
     }
   });
 
-  it("leaves status unchanged when steering delivery fails in the tool path", () => {
+  it("leaves status unchanged when steering delivery fails in the tool path", async () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
     runningMap.clear();
@@ -2355,12 +2361,15 @@ describe("subagent interruption", () => {
     );
 
     try {
-      runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "go" }, () => {
+      runningMap.set("a1", makeRunning({
+        statusState: activeState,
+        ...sendingTo(() => {
           throw new Error("mux write failed");
         }),
+      }));
+
+      const result = await withMockedNow(20_000, () =>
+        testApi.handleSubagentSteer({ name: "Worker", message: "go" }),
       );
 
       assert.match(result.content[0].text, /Failed to deliver message/);
@@ -2804,23 +2813,22 @@ describe("exit trailer / marker", () => {
 
 describe("pollForExit", () => {
   const signal = new AbortController().signal;
+  const tmuxDeps = (paneState: () => PaneState, readScreen = async () => "") => ({
+    kind: "tmux" as const,
+    paneState: async () => paneState(),
+    readScreen,
+  });
 
   it("returns pane-gone after two consecutive missing checks", async () => {
     let checks = 0;
-    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
-      paneState: () => (checks++, "absent"),
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, tmuxDeps(() => (checks++, "absent")));
     assert.equal(result.reason, "pane-gone");
     assert.equal(checks, 2);
   });
 
   it("does not report pane-gone on a single transient miss", async () => {
     let n = 0;
-    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, {
-      paneState: () => (n++ !== 0 ? "present" : "absent"),
-      readScreen: async () => (n > 2 ? `${MARKER_PREFIX}nabc_3__` : ""),
-    });
+    const result = await pollForExit("%9", signal, { interval: 1, doneNonce: "nabc" }, tmuxDeps(() => (n++ !== 0 ? "present" : "absent"), async () => (n > 2 ? `${MARKER_PREFIX}nabc_3__` : "")));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 3 });
   });
 
@@ -2833,10 +2841,7 @@ describe("pollForExit", () => {
       doneFile,
       doneNonce: "nabc",
       onTick: () => { if (++ticks === 2) writeFileSync(doneFile, "7\n"); },
-    }, {
-      paneState: () => "present",
-      readScreen: async () => `${MARKER_PREFIX}nzzz_0__`,
-    });
+    }, tmuxDeps(() => "present", async () => `${MARKER_PREFIX}nzzz_0__`));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 7 });
     assert.equal(existsSync(doneFile), false);
     rmSync(dir, { recursive: true, force: true });
@@ -2846,10 +2851,7 @@ describe("pollForExit", () => {
     const dir = createTestDir();
     const doneFile = join(dir, "w.done");
     let checks = 0;
-    const result = await pollForExit("%9", signal, { interval: 1, doneFile }, {
-      paneState: () => { if (++checks === 2) writeFileSync(doneFile, "0"); return "absent"; },
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1, doneFile }, tmuxDeps(() => { if (++checks === 2) writeFileSync(doneFile, "0"); return "absent"; }));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
     rmSync(dir, { recursive: true, force: true });
   });
@@ -2858,24 +2860,18 @@ describe("pollForExit", () => {
     // absent, unknown x5, absent: the unknowns neither reach pane-gone nor reset the miss count.
     const states: PaneState[] = ["absent", "unknown", "unknown", "unknown", "unknown", "unknown", "absent"];
     let i = 0;
-    const result = await pollForExit("%9", signal, { interval: 1 }, {
-      paneState: () => states[i++],
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1 }, tmuxDeps(() => states[i++]));
     assert.equal(result.reason, "pane-gone");
     assert.equal(i, states.length);
   });
 
   it("gives up with tmux-unreachable after prolonged tmux errors", async () => {
     let i = 0;
-    const result = await pollForExit("%9", signal, { interval: 1 }, {
-      paneState: () => (i++, "unknown"),
-      readScreen: async () => "",
-    });
+    const result = await pollForExit("%9", signal, { interval: 1 }, tmuxDeps(() => (i++, "unknown")));
     assert.equal(result.reason, "tmux-unreachable");
     assert.equal(result.exitCode, 1);
     assert.match(result.errorMessage ?? "", /tmux was unreachable/);
-    assert.equal(i, TMUX_UNREACHABLE_CHECKS);
+    assert.equal(i, UNREACHABLE_CHECKS);
   });
 
   it("treats an empty done file as not yet written", async () => {
@@ -2891,10 +2887,7 @@ describe("pollForExit", () => {
         assert.equal(existsSync(doneFile), true);
         if (ticks === 3) writeFileSync(doneFile, "5\n");
       },
-    }, {
-      paneState: () => "present",
-      readScreen: async () => "",
-    });
+    }, tmuxDeps(() => "present"));
     assert.deepEqual(result, { reason: "sentinel", exitCode: 5 });
     rmSync(dir, { recursive: true, force: true });
   });
@@ -3016,5 +3009,59 @@ describe("read-only git tool", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("terminal selection", () => {
+  const rex = { REX_BLOCK: "block:root" };
+  const tmux = { TMUX: "/tmp/example,123,0" };
+  const nested = { ...rex, ...tmux };
+
+  it("uses the current terminal and prefers tmux when nested", () => {
+    assert.equal(selectBackend(undefined, rex), "rex");
+    assert.equal(selectBackend("auto", tmux), "tmux");
+    assert.equal(selectBackend("auto", nested), "tmux");
+    assert.throws(() => selectBackend("auto", {}), /Rex or tmux/);
+  });
+
+  it("honors overrides and pins descendants to the resolved backend", () => {
+    assert.equal(selectBackend("rex", nested), "rex");
+    assert.equal(selectBackend("tmux", nested), "tmux");
+    assert.equal(selectBackend("tmux", { ...nested, PI_SUBAGENT_BACKEND: "rex" }), "rex");
+    assert.throws(() => selectBackend("other", nested), /Invalid subagent backend/);
+  });
+});
+
+describe("Rex failure handling", () => {
+  it("rejects malformed, stale or incomplete window lists", () => {
+    assert.throws(() => parseWindows("not JSON", "block:root"));
+    assert.throws(() => parseWindows('{"session_id":"session:x","windows":[]}', "block:root"), /root pane/);
+    assert.throws(() => parseWindows('{"session_id":"session:x","windows":[{}]}', "block:root"), /window ID/);
+  });
+
+  it("recovers a completion marker from a retained pane", async () => {
+    const result = await pollForExit("block:test", AbortSignal.timeout(1000), { interval: 1, doneNonce: "nretained" }, {
+      kind: "rex",
+      paneState: async () => "dead",
+      readScreen: async () => "output\n__SUBAGENT_DONE_nretained_12__\n",
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 12 });
+  });
+
+  it("distinguishes malformed responses and CLI failures from confirmed closure", async t => {
+    const saved = process.env;
+    process.env = { ...saved, REX_BLOCK: "block:root", PI_SUBAGENT_ROOT_PANE: "block:root" };
+    t.after(() => { process.env = saved; });
+    const output = ["{}", "bad json", "{}", '{"last_exit":null}', '{"last_exit":{"exit_code":1}}', "bad json", '{"blocks":[]}'];
+    const backend = createRexBackend(tmpdir(), async () => {
+      if (!output.length) throw new Error("timeout");
+      return output.shift()!;
+    });
+    for (const expected of ["unknown", "unknown", "present", "dead", "absent", "unknown"]) {
+      assert.equal(await backend.paneState("block:test"), expected);
+    }
+    const result = await pollForExit("block:test", AbortSignal.timeout(3000), { interval: 1 }, backend);
+    assert.equal(result.reason, "rex-unreachable");
+    await assert.rejects(backend.sendCommand("block:test", "hi"), /timeout/);
   });
 });

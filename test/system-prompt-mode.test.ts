@@ -57,7 +57,7 @@ function simulateRouting(
 // --- Fixtures ---
 
 const AGENT_REPLACE = `---
-model: google-vertex/gemini-4-neon
+model: openai/gpt-6.2-sol
 system-prompt: replace
 auto-exit: true
 ---
@@ -65,20 +65,20 @@ auto-exit: true
 You are a specialized agent.`;
 
 const AGENT_APPEND = `---
-model: google-vertex/gemini-4-neon
+model: openai/gpt-6.2-sol
 system-prompt: append
 ---
 
 You are an appended identity.`;
 
 const AGENT_DEFAULT = `---
-model: google-vertex/gemini-4-neon
+model: openai/gpt-6.2-sol
 ---
 
 You are a default agent.`;
 
 const AGENT_INVALID = `---
-model: google-vertex/gemini-4-neon
+model: openai/gpt-6.2-sol
 system-prompt: foobar
 ---
 

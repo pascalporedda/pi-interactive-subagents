@@ -1,12 +1,29 @@
 # pi-interactive-subagents
 
-Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
+Async subagents for [pi](https://github.com/badlogic/pi-mono), running in Rex or tmux panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
 
-**tmux-only fork.** See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux, zellij, and WezTerm.
+## Terminal selection
+
+Start Pi inside [Rex](https://www.superlogical.com/rex/docs/automate/cli) or [tmux](https://github.com/tmux/tmux). Only the selected terminal and its CLI are required. The extension detects the terminal on the first launch or resume in a Pi session.
+
+| Where Pi runs | Default behavior |
+| --- | --- |
+| Rex | Keep Pi full-width and put agents in separate tabs. |
+| tmux, including tmux inside Rex | Split beside Pi first, then use background windows. |
+
+To override detection, copy `config.json.example` to `config.json` if needed and set the top-level `backend` to `"rex"` or `"tmux"`. The default is `"auto"`. Restart Pi after changing it. The selected terminal must be reachable. Descendants inherit the selection.
+
+### Rex tabs
+
+The first subagent opens a background tab named `subagents-1`. More agents split that tab up to `panes.maxPanesPerWindow` (default 4). The fifth opens `subagents-2`. Switch tabs to interact with agents. Opening a tab or split keeps your current keyboard focus. `panes.maxParentPanes` only applies to tmux.
+
+Nested agents share their root Pi session’s tabs. The extension tracks Rex block and window IDs under the root session’s artifacts directory. Renaming a tab is fine. If you add your own pane, the extension leaves it alone and stops adding agents to that tab.
+
+Tested with Rex server 1.0.1 on macOS. Inside Rex, check that `rex whoami --json` reports a block ID matching `REX_BLOCK`. For an explicit Rex override inside tmux, check that the tmux shell still has that variable and can find `rex` on PATH.
 
 ## How it works
 
-`subagent()` returns immediately. The sub-agent runs in its own tmux pane — a right split off the parent pi pane, so pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
+`subagent()` returns immediately. The sub-agent runs in its own terminal pane. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
 
 ```
 ╭─ Subagents ──────────────────────────── 2 running ─╮
@@ -17,7 +34,7 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux p
 
 Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
 
-Pane placement keeps the orchestrator usable with many subagents:
+### tmux placement
 
 - The root orchestrator's first **N** live subagents (default 3) split beside it in its own window (`even-horizontal` layout, re-applied after every spawn/exit).
 - Further subagents go to background windows in the same tmux session named `subagents-1`, `subagents-2`, … with up to **M** panes each (default 4, `tiled` layout). They are created with `new-window -d`, so focus never jumps; a window closes when its last pane exits. The launch result says where a subagent landed (e.g. `in window subagents-2`).
@@ -31,9 +48,15 @@ export PI_SUBAGENT_MAX_PARENT_PANES=0       # 0 = always use overflow windows
 export PI_SUBAGENT_MAX_PANES_PER_WINDOW=6
 ```
 
-Completion is detected via a per-launch done file (`<artifacts>/subagent-scripts/<name>-<id>.done`, written by the launch script with the exit code), with a per-launch nonce screen marker as fallback. If a subagent's pane is killed or closed, the orchestrator receives an error result (including the last assistant message) instead of waiting forever. The same happens if the tmux server stays unreachable for ~30 consecutive checks (`tmux-unreachable`); brief tmux hiccups are ignored.
+### Launch and completion on both terminals
 
-If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
+Completion is detected via a per-launch done file (`<artifacts>/subagent-scripts/<name>-<id>.done`, written by the launch script with the exit code), with a per-launch nonce screen marker as fallback. If a subagent's pane is killed or closed, the orchestrator receives an error result (including the last assistant message) instead of waiting forever. The same happens if the terminal server stays unreachable for 30 consecutive checks (`tmux-unreachable` or `rex-unreachable`). Brief outages are ignored.
+
+Rex starts the launch script directly in each new tab or split with `--interactive --keep-open`. tmux starts it through `zsh -ilc` when `default-shell` is zsh and `default-command` is empty. Direct launches load shell startup files and bypass the prompt, so they avoid shell history and the startup delay. Setup that runs at the first prompt, such as some direnv configurations, may not run.
+
+Both direct launch paths retain the pane until Pi reads its final output and closes it. If the process exits without signalling completion, the `pane-dead` error includes its last output.
+
+Other tmux shells and sessions with a custom `default-command` use a typed launch. A leading space keeps the command out of zsh history when `HIST_IGNORE_SPACE` is enabled. If a slow shell drops the launch command, increase the delay.
 
 ```bash
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
@@ -43,7 +66,7 @@ export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
 
 | Tool | Description |
 | --- | --- |
-| `subagent` | Spawn a sub-agent in a dedicated tmux pane (async) |
+| `subagent` | Spawn a sub-agent in a dedicated terminal pane (async) |
 | `subagent_message` | Message a sub-agent by name — steers it if running, resumes its session if finished |
 | `subagents_list` | List available agent definitions |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
@@ -124,7 +147,7 @@ Place a `.md` file in `.pi/agents/` (project) or `~/.pi/agent/agents/` (global).
 ---
 name: my-agent
 description: Does something specific
-model: google-vertex/gemini-4-neon
+model: openai/gpt-6.2-sol
 thinking: medium
 tools: read, edit, write, safe_bash, web_search
 session-mode: lineage-only
@@ -214,11 +237,14 @@ Status display is configured via `config.json` in the extension directory (copy 
 ## Requirements
 
 - [pi](https://github.com/badlogic/pi-mono)
-- [tmux](https://github.com/tmux/tmux)
+- Either Rex with its CLI or tmux
+- For a source checkout, run `npm ci` to install dependencies.
 
-```bash
-tmux new -A -s pi 'pi'
-```
+## Tests
+
+Run `npm test` for unit tests. Run `node --test --test-concurrency=1 test/integration/{local-lifecycle,overflow-placement,rex}.test.ts` for isolated terminal tests. The lifecycle tests use the Pi CLI and a local test provider. Rex tests need a running Rex server and the CLI on PATH.
+
+The full `npm run test:integration` suite also runs live model tests when started inside tmux. These use `openai/gpt-6.2-sol` for both Pi and its subagents, require OpenAI credentials and can incur charges.
 
 ## Acknowledgements
 
