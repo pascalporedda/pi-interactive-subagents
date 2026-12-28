@@ -16,7 +16,7 @@
  */
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import {
   getAvailableBackends,
   createTestEnv,
@@ -200,73 +200,27 @@ for (const backend of backends) {
       const task = [
         `Call the subagent tool with these EXACT parameters:`,
         `  name: "Fork-${id}"`,
-        `  fork: true`,
-        `  task: "Run this bash command: echo 'FORK_OK_${id}' > '${markerFile}'"`,
-        `Do not set the agent parameter. Just set name, fork, and task.`,
-        `After you receive the result, say FORK_COMPLETE.`,
+        `  agent: "test-fork"`,
+        `  task: "Write your PI_SUBAGENT_SESSION path to '${markerFile}' using bash."`,
       ].join("\n");
 
       startPi(surface, env.dir, task);
-
-      // Verify: forked subagent created the file
-      const content = await waitForFile(markerFile, PI_TIMEOUT, /FORK_OK/);
-      assert.ok(content.includes(`FORK_OK_${id}`), `Fork marker file should exist with content`);
-
-      // Wait for the outer pi to show the result
-      const screen = await waitForScreen(
-        surface,
-        /FORK_COMPLETE|completed|Sub-agent.*"Fork/i,
-        PI_TIMEOUT,
-      );
-
-      // Verify: the forked session has a parent link
-      const sessionMatch = screen.match(/Session:\s*(\S+\.jsonl)/);
-      if (sessionMatch) {
-        const sessionFile = sessionMatch[1];
-        assert.ok(existsSync(sessionFile), `Fork session file should exist: ${sessionFile}`);
-
-        const entries = readFileSync(sessionFile, "utf8")
-          .trim()
-          .split("\n")
-          .map((l) => JSON.parse(l));
-        const header = entries[0];
-        assert.equal(header.type, "session", "First entry should be session header");
-        assert.ok(header.parentSession, "Fork session should have parentSession field");
-        // Fork sessions include parent context (model_change entries etc.)
-        assert.ok(entries.length >= 2, "Fork session should have context entries beyond header");
-      }
+      const path = (await waitForFile(markerFile, PI_TIMEOUT, /\.jsonl/)).trim();
+      const entries = readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.equal(entries[0].type, "session");
+      assert.ok(entries[0].parentSession, "Fork session should link to the parent");
+      assert.ok(entries.length >= 2, "Fork session should have context beyond the header");
     });
 
-    // ── caller_ping ──
-
-    it("subagent caller_ping sends notification back to the parent", async () => {
+    it("delivers a subagent question to the parent", async () => {
       const id = uniqueId();
-
       const surface = createTrackedSurface(env, `ping-${id}`);
       await sleep(1000);
-
-      const task = [
-        `Call the subagent tool with these EXACT parameters:`,
-        `  name: "Ping-${id}"`,
-        `  agent: "test-ping"`,
-        `  task: "PING_TEST_${id}"`,
-        `Just call the subagent tool once. Do not do anything else before calling it.`,
-      ].join("\n");
-
-      startPi(surface, env.dir, task);
-
-      // The test-ping agent calls caller_ping, which steers a "needs help" message
-      // back to the outer pi. Look for it on screen.
-      const screen = await waitForScreen(
-        surface,
-        /needs help|PING|caller_ping|ping/i,
-        PI_TIMEOUT,
-      );
-
-      assert.ok(
-        /needs help|PING/i.test(screen),
-        `Screen should show ping notification. Got:\n${screen.slice(-800)}`,
-      );
+      startPi(surface, env.dir, [
+        `Call subagent with name "Ping-${id}", agent "test-ping", and task "Ask for a color".`,
+        `When the question arrives reply using subagent_message with the color blue.`,
+      ].join("\n"));
+      await waitForScreen(surface, /asks a question[\s\S]*Which color should the marker use/i, PI_TIMEOUT);
     });
 
     // ── Agent discovery ──
@@ -299,7 +253,7 @@ for (const backend of backends) {
 
     // ── Subagent with custom system prompt ──
 
-    it("passes systemPrompt to subagent", async () => {
+    it("applies the subagent system prompt", async () => {
       const id = uniqueId();
       const markerFile = `${env.dir}/pi-integ-sysprompt-${id}.txt`;
       trackTempFile(env, markerFile);
@@ -311,7 +265,6 @@ for (const backend of backends) {
         `Call the subagent tool with these parameters:`,
         `  name: "SysP-${id}"`,
         `  agent: "test-echo"`,
-        `  systemPrompt: "Always start your response with CUSTOM_PROMPT_ACTIVE."`,
         `  task: "Write 'SYSPROMPT_${id}' to ${markerFile} using bash: echo 'SYSPROMPT_${id}' > '${markerFile}'"`,
         `After the subagent completes, say SYSPROMPT_TEST_DONE.`,
       ].join("\n");
@@ -320,6 +273,7 @@ for (const backend of backends) {
 
       const content = await waitForFile(markerFile, PI_TIMEOUT, /SYSPROMPT/);
       assert.ok(content.includes(`SYSPROMPT_${id}`), `System prompt test marker should exist`);
+      await waitForScreen(surface, /CUSTOM_PROMPT_ACTIVE/, PI_TIMEOUT);
     });
   });
 }
