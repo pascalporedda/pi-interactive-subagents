@@ -5,9 +5,9 @@
  * Loaded into a child pi process via `--extension` when an agent's `tools`
  * frontmatter lists `safe_bash`. See CUSTOM_TOOL_EXTENSIONS in ../index.ts.
  */
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { createBashTool } from "@mariozechner/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { createBashTool } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
 
 const DANGEROUS_PATTERNS = [
 	/\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+)?(-[a-zA-Z]*r[a-zA-Z]*\s+)?(\/|~\/?\s|~\/?\b)/,
@@ -29,7 +29,7 @@ const DANGEROUS_PATTERNS = [
 ];
 
 function isDangerous(command: string): string | null {
-	const normalized = command.replace(/\\\n/g, " ");
+	const normalized = command.replace(/\\\n/g, ' ');
 	for (const pattern of DANGEROUS_PATTERNS) {
 		if (pattern.test(normalized)) {
 			return `Command blocked by safe_bash: matches dangerous pattern ${pattern}`;
@@ -42,17 +42,14 @@ export default function (pi: ExtensionAPI) {
 	const bashTool = createBashTool(process.cwd());
 
 	pi.registerTool({
-		name: "safe_bash",
-		label: "Safe Bash",
-		description:
-			"Execute a bash command. Blocks dangerous commands (rm -rf /, sudo, mkfs, etc.).",
+		name: 'safe_bash',
+		label: 'Safe Bash',
+		description: 'Execute a bash command. Blocks dangerous commands (rm -rf /, sudo, mkfs, etc.).',
 		parameters: Type.Object({
-			command: Type.String({ description: "Bash command to execute" }),
-			timeout: Type.Optional(
-				Type.Number({ description: "Timeout in seconds (optional)" }),
-			),
+			command: Type.String({ description: 'Bash command to execute' }),
+			timeout: Type.Optional(Type.Number({ description: 'Timeout in seconds (optional)' })),
 		}),
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
+		async execute(toolCallId, params, signal, onUpdate) {
 			const danger = isDangerous(params.command);
 			if (danger) {
 				throw new Error(danger);

@@ -1,6 +1,6 @@
 ---
 description: Review the current work for standards, architecture, bugs, and security, verify the findings adversarially, then offer a fix loop
-argument-hint: "[base-ref] [focus]"
+argument-hint: '[base-ref] [focus]'
 ---
 
 Run a code review of the current work using the `reviewer`, `bug-reviewer`, and `adversarial-reviewer` subagents. This is review only: do not edit, stage, commit, or push until I approve fixes.

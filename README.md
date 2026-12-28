@@ -1,14 +1,14 @@
 # pi-interactive-subagents
 
-Async subagents for [pi](https://github.com/badlogic/pi-mono), running in Rex or tmux panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
+Async subagents for [pi](https://github.com/earendil-works/pi), running in Rex or tmux panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
 
 ## Terminal selection
 
 Start Pi inside [Rex](https://www.superlogical.com/rex/docs/automate/cli) or [tmux](https://github.com/tmux/tmux). Only the selected terminal and its CLI are required. The extension detects the terminal on the first launch or resume in a Pi session.
 
-| Where Pi runs | Default behavior |
-| --- | --- |
-| Rex | Keep Pi full-width and put agents in separate tabs. |
+| Where Pi runs                   | Default behavior                                    |
+| ------------------------------- | --------------------------------------------------- |
+| Rex                             | Keep Pi full-width and put agents in separate tabs. |
 | tmux, including tmux inside Rex | Split beside Pi first, then use background windows. |
 
 To override detection, copy `config.json.example` to `config.json` if needed and set the top-level `backend` to `"rex"` or `"tmux"`. The default is `"auto"`. Restart Pi after changing it. The selected terminal must be reachable. Descendants inherit the selection.
@@ -64,36 +64,36 @@ export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
 
 ## Tools
 
-| Tool | Description |
-| --- | --- |
-| `subagent` | Spawn a sub-agent in a dedicated terminal pane (async) |
+| Tool               | Description                                                                         |
+| ------------------ | ----------------------------------------------------------------------------------- |
+| `subagent`         | Spawn a sub-agent in a dedicated terminal pane (async)                              |
 | `subagent_message` | Message a sub-agent by name — steers it if running, resumes its session if finished |
-| `subagents_list` | List available agent definitions |
-| `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
+| `subagents_list`   | List available agent definitions                                                    |
+| `ask_question`     | _(sub-agent sessions only)_ Ask the orchestrator a question and wait for the reply  |
 
 There is also a `/subagent <agent> <task>` command for spawning directly.
 
 ### Spawning
 
 ```typescript
-subagent({ agent: "scout", task: "Analyze the auth module" });
-subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode toggle" });
+subagent({ agent: 'scout', task: 'Analyze the auth module' });
+subagent({ agent: 'worker', name: 'dark-mode', task: 'Implement the dark mode toggle' });
 ```
 
-| Parameter | Type | Default | Description |
-| --------- | ---- | ------- | ----------- |
-| `agent` | string | required | Which agent to spawn (must be known and permitted) |
-| `task` | string | required | Task prompt |
-| `name` | string | agent name | Display name for the pane and widget. Must be unique — duplicates are auto-suffixed (`scout`, `scout-2`, …) |
-| `model` | string | agent's model | Override the model for this spawn |
-| `cwd` | string | agent's `cwd` | Working directory (see [Role folders](#role-folders)) |
+| Parameter | Type   | Default       | Description                                                                                                 |
+| --------- | ------ | ------------- | ----------------------------------------------------------------------------------------------------------- |
+| `agent`   | string | required      | Which agent to spawn (must be known and permitted)                                                          |
+| `task`    | string | required      | Task prompt                                                                                                 |
+| `name`    | string | agent name    | Display name for the pane and widget. Must be unique — duplicates are auto-suffixed (`scout`, `scout-2`, …) |
+| `model`   | string | agent's model | Override the model for this spawn                                                                           |
+| `cwd`     | string | agent's `cwd` | Working directory (see [Role folders](#role-folders))                                                       |
 
 ### Messaging
 
 `subagent_message` is addressed **by name only**. Names are unique per session and persist after a sub-agent finishes, so the same name works either way:
 
 ```typescript
-subagent_message({ name: "scout", message: "Also check the auth middleware" });
+subagent_message({ name: 'scout', message: 'Also check the auth middleware' });
 ```
 
 - **Running** — the message is typed into the live pane (newlines flattened) and picked up at the next turn boundary. The call returns immediately; the eventual completion still arrives as a steer message.
@@ -111,17 +111,17 @@ If the reply arrives while the sub-agent is still mid-turn, it is absorbed into 
 
 ## Bundled agents
 
-| Agent | Model | Tools | Role |
-| ----- | ----- | ----- | ---- |
-| **scout** | `openai/gpt-6.2-sol` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Read-only codebase recon with low reasoning and OpenAI priority requested |
-| **researcher** | `openai/gpt-6.2-sol` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **worker-sol** | `openai/gpt-6.2-sol` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on GPT-6.2 Sol (thinking: medium) with strict scope and no-overengineering rules; loads `deduplicate-domain-rules` and `type-boundary-cleanup`; may spawn `scout` and `researcher` |
-| **worker-opus** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); loads `deduplicate-domain-rules` and `type-boundary-cleanup`; may spawn `scout` and `researcher` |
-| **ui-builder** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_fetch`, `browser_*` + spawning | Builds UI (thinking: medium) with the bundled [antislop](https://github.com/miqdadbadjuber/anti-slop) v4.1.0 skills (MIT) and `ui-coherence`: direction from `DESIGN.md`, one token file, stylelint, a quick look at 390px and 1280px; loads only `antislop-ui` and `ui-coherence` up front; may add stylelint, proposes other linters; may spawn `scout` and `researcher` |
-| **ui-reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git`, `safe_bash`, `browser_*` | Audits built UI with antislop in after mode and `ui-coherence` (thinking: high): screenshots and states at 390px and 1280px, keyboard, contrast, tokens and classes; returns numbered findings and the failing Delivery Gate lines; read-only |
-| **reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Standards and architecture review of a diff against repo docs (`AGENTS.md`, `CODING_STANDARDS.md`, `CODE_REVIEW.md`, `CONTRIBUTING.md`), repo skills, and the bundled `type-boundary-cleanup`, `deduplicate-domain-rules`, `complexity-review` skills; proposes lint rules that prevent repeats (`lint-guardrails`) |
-| **bug-reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git`, `safe_bash` | Finds bugs, regressions, and security issues (`owasp-security` skill) in a diff (thinking: high); may run existing checks |
-| **adversarial-reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git` (read-only) | Gets only the findings, no task context, and tries to disprove each against the code (thinking: high) |
+| Agent                    | Model                                             | Tools                                                                | Role                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------ | ------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **scout**                | `openai/gpt-6.2-sol`                              | `read`, `grep`, `find`, `ls`, `git` (read-only)                      | Read-only codebase recon with low reasoning and OpenAI priority requested                                                                                                                                                                                                                                                                                                  |
+| **researcher**           | `openai/gpt-6.2-sol`                              | `web_search`, `web_fetch`, `safe_bash`                               | Web research, synthesized into a sourced brief                                                                                                                                                                                                                                                                                                                             |
+| **worker-sol**           | `openai/gpt-6.2-sol`                              | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning              | General implementer on GPT-6.2 Sol (thinking: medium) with strict scope and no-overengineering rules; loads `deduplicate-domain-rules` and `type-boundary-cleanup`; may spawn `scout` and `researcher`                                                                                                                                                                     |
+| **worker-opus**          | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_fetch` + spawning              | General implementer on Claude Opus 5.5 via Amazon Bedrock (thinking: medium); loads `deduplicate-domain-rules` and `type-boundary-cleanup`; may spawn `scout` and `researcher`                                                                                                                                                                                             |
+| **ui-builder**           | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `write`, `edit`, `bash`, `web_fetch`, `browser_*` + spawning | Builds UI (thinking: medium) with the bundled [antislop](https://github.com/miqdadbadjuber/anti-slop) v4.1.0 skills (MIT) and `ui-coherence`: direction from `DESIGN.md`, one token file, stylelint, a quick look at 390px and 1280px; loads only `antislop-ui` and `ui-coherence` up front; may add stylelint, proposes other linters; may spawn `scout` and `researcher` |
+| **ui-reviewer**          | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git`, `safe_bash`, `browser_*`        | Audits built UI with antislop in after mode and `ui-coherence` (thinking: high): screenshots and states at 390px and 1280px, keyboard, contrast, tokens and classes; returns numbered findings and the failing Delivery Gate lines; read-only                                                                                                                              |
+| **reviewer**             | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git` (read-only)                      | Standards and architecture review of a diff against repo docs (`AGENTS.md`, `CODING_STANDARDS.md`, `CODE_REVIEW.md`, `CONTRIBUTING.md`), repo skills, and the bundled `type-boundary-cleanup`, `deduplicate-domain-rules`, `complexity-review` skills; proposes lint rules that prevent repeats (`lint-guardrails`)                                                        |
+| **bug-reviewer**         | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git`, `safe_bash`                     | Finds bugs, regressions, and security issues (`owasp-security` skill) in a diff (thinking: high); may run existing checks                                                                                                                                                                                                                                                  |
+| **adversarial-reviewer** | `amazon-bedrock/global.anthropic.claude-opus-5-5` | `read`, `grep`, `find`, `ls`, `git` (read-only)                      | Gets only the findings, no task context, and tries to disprove each against the code (thinking: high)                                                                                                                                                                                                                                                                      |
 
 All are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
 
@@ -159,24 +159,24 @@ You are a specialized agent that does X...
 
 ### Frontmatter reference
 
-| Field | Type | Description |
-| ----- | ---- | ----------- |
-| `name` | string | Agent name (used in `agent: "my-agent"`) |
-| `description` | string | Shown in `subagents_list` |
-| `model` | string | Default model |
-| `thinking` | string | `minimal`, `low`, `medium`, or `high` |
-| `fast-extension` | string | Path to the installed `pi-codex-fast/index.ts`. Expands `~/`, explicitly loads the extension despite `--no-extensions`, and passes `--fast` on spawn and resume. Omit to leave fast mode unchanged. The extension supports official OpenAI routes only; priority is requested, not guaranteed. |
-| `tools` | string | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `git` (read-only git, no shell), `video_extract`, `youtube_search`, `google_image_search`, and `browser_*` (the browser extension in `~/.pi/agent/extensions/browser`, switched on for that subagent only). Only the extensions backing the listed tools are loaded into the child |
-| `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
-| `skills` | string | Comma-separated skill names to auto-load. Names matching a skill bundled in this package's `.agents/skills/` are also passed as `--skill`, so they load outside this repo |
-| `available-skills` | string | Comma-separated bundled skill names passed as `--skill` without auto-loading. The child sees their descriptions and reads them when a task needs them |
-| `session-mode` | string | `standalone` (default), `lineage-only`, or `fork` — see below |
-| `system-prompt` | string | `append` or `replace`: pass the body as the child's `--append-system-prompt` / `--system-prompt`. Omit and the body is prepended to the task prompt instead |
-| `auto-exit` | boolean | Auto-shutdown when the agent finishes (see below) |
-| `interactive` | boolean | Whether stall/recovery transitions wake the parent (see below) |
-| `cwd` | string | Default working directory |
-| `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
-| `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
+| Field                      | Type    | Description                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                     | string  | Agent name (used in `agent: "my-agent"`)                                                                                                                                                                                                                                                                                                                                                                                              |
+| `description`              | string  | Shown in `subagents_list`                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `model`                    | string  | Default model                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `thinking`                 | string  | `minimal`, `low`, `medium`, or `high`                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `fast-extension`           | string  | Path to the installed `pi-codex-fast/index.ts`. Expands `~/`, explicitly loads the extension despite `--no-extensions`, and passes `--fast` on spawn and resume. Omit to leave fast mode unchanged. The extension supports official OpenAI routes only; priority is requested, not guaranteed.                                                                                                                                        |
+| `tools`                    | string  | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `git` (read-only git, no shell), `video_extract`, `youtube_search`, `google_image_search`, and `browser_*` (the browser extension in `~/.pi/agent/extensions/browser`, switched on for that subagent only). Only the extensions backing the listed tools are loaded into the child |
+| `subagent_agents`          | string  | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all                                                                                                                                                                                        |
+| `skills`                   | string  | Comma-separated skill names to auto-load. Names matching a skill bundled in this package's `.agents/skills/` are also passed as `--skill`, so they load outside this repo                                                                                                                                                                                                                                                             |
+| `available-skills`         | string  | Comma-separated bundled skill names passed as `--skill` without auto-loading. The child sees their descriptions and reads them when a task needs them                                                                                                                                                                                                                                                                                 |
+| `session-mode`             | string  | `standalone` (default), `lineage-only`, or `fork` — see below                                                                                                                                                                                                                                                                                                                                                                         |
+| `system-prompt`            | string  | `append` or `replace`: pass the body as the child's `--append-system-prompt` / `--system-prompt`. Omit and the body is prepended to the task prompt instead                                                                                                                                                                                                                                                                           |
+| `auto-exit`                | boolean | Auto-shutdown when the agent finishes (see below)                                                                                                                                                                                                                                                                                                                                                                                     |
+| `interactive`              | boolean | Whether stall/recovery transitions wake the parent (see below)                                                                                                                                                                                                                                                                                                                                                                        |
+| `cwd`                      | string  | Default working directory                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name                                                                                                                                                                                                                                                                                                                                                                          |
+| `cli`                      | string  | `claude` runs the agent via the Claude Code CLI instead of pi                                                                                                                                                                                                                                                                                                                                                                         |
 
 ### session-mode
 
@@ -217,7 +217,7 @@ project/
 ```
 
 ```typescript
-subagent({ agent: "worker", cwd: "agents/sre", task: "Review the deployment pipeline" });
+subagent({ agent: 'worker', cwd: 'agents/sre', task: 'Review the deployment pipeline' });
 ```
 
 Set a per-agent default with `cwd:` in frontmatter.
@@ -230,21 +230,26 @@ Status display is configured via `config.json` in the extension directory (copy 
 
 ```json
 {
-  "status": { "enabled": true }
+	"status": { "enabled": true }
 }
 ```
 
 ## Requirements
 
-- [pi](https://github.com/badlogic/pi-mono)
+- [pi](https://github.com/earendil-works/pi)
 - Either Rex with its CLI or tmux
-- For a source checkout, run `npm ci` to install dependencies.
 
-## Tests
+## Development
 
-Run `npm test` for unit tests. Run `node --test --test-concurrency=1 test/integration/{local-lifecycle,overflow-placement,rex}.test.ts` for isolated terminal tests. The lifecycle tests use the Pi CLI and a local test provider. Rex tests need a running Rex server and the CLI on PATH.
+The repo uses [Vite+](https://viteplus.dev/) (`vp`) with Node 26 (pinned in `.node-version`) and pnpm.
 
-The full `npm run test:integration` suite also runs live model tests when started inside tmux. These use `openai/gpt-6.2-sol` for both Pi and its subagents, require OpenAI credentials and can incur charges.
+```bash
+vp install              # install dependencies
+vp check                # format, lint and type checks
+vp test run --project unit
+```
+
+Run `vp test run --project integration --no-file-parallelism` (or `pnpm test:integration`) for the terminal tests. The lifecycle tests use the Pi CLI and a local test provider. Rex tests need a running Rex server and the CLI on PATH. When started inside tmux, the suite also runs live model tests. These use `openai/gpt-6.2-sol` for both Pi and its subagents, require OpenAI credentials and can incur charges.
 
 ## Acknowledgements
 
