@@ -1,42 +1,51 @@
 {
-  "name": "pi-interactive-subagents",
-  "version": "3.7.2",
-  "description": "Interactive subagents for pi - spawn, orchestrate, and manage sub-agent sessions in Rex or tmux",
-  "keywords": [
-    "pi-package"
-  ],
-  "license": "MIT",
-  "author": "Amos Blomqvist",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/amosblomqvist/pi-interactive-subagents"
-  },
-  "type": "module",
-  "scripts": {
-    "test": "node --test test/test.ts",
-    "test:integration": "node --test --test-concurrency=1 test/integration/*.test.ts"
-  },
-  "peerDependencies": {
-    "@mariozechner/pi-coding-agent": "*",
-    "@mariozechner/pi-tui": "*",
-    "@sinclair/typebox": "*"
-  },
-  "pi": {
-    "extensions": [
-      "./pi-extension/subagents/index.ts"
-    ],
-    "prompts": [
-      "./prompts/*.md"
-    ]
-  },
-  "devDependencies": {
-    "@mariozechner/pi-coding-agent": "^0.65.0",
-    "@mariozechner/pi-tui": "^0.65.0",
-    "@sinclair/typebox": "^0.34.49",
-    "@types/proper-lockfile": "^4.1.4"
-  },
-  "dependencies": {
-    "proper-lockfile": "^4.1.2"
-  },
-  "packageManager": "pnpm@12.31.0"
+	"name": "pi-interactive-subagents",
+	"version": "3.7.2",
+	"description": "Interactive subagents for pi - spawn, orchestrate, and manage sub-agent sessions in Rex or tmux",
+	"keywords": [
+		"pi-package"
+	],
+	"license": "MIT",
+	"author": "Amos Blomqvist",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/amosblomqvist/pi-interactive-subagents"
+	},
+	"type": "module",
+	"scripts": {
+		"check": "vp check",
+		"format": "vp fmt",
+		"format:check": "vp fmt --check",
+		"lint": "vp lint .",
+		"lint:fix": "vp check --fix",
+		"typecheck": "vp exec tsc --noEmit",
+		"test": "vp test run --project unit",
+		"test:integration": "vp test run --project integration --no-file-parallelism"
+	},
+	"dependencies": {
+		"proper-lockfile": "^4.1.2"
+	},
+	"devDependencies": {
+		"@mariozechner/pi-coding-agent": "^0.65.0",
+		"@mariozechner/pi-tui": "^0.65.0",
+		"@sinclair/typebox": "^0.34.49",
+		"@types/node": "^26.6.12",
+		"@types/proper-lockfile": "^4.1.4",
+		"typescript": "^5.9.3",
+		"vite-plus": "catalog:"
+	},
+	"peerDependencies": {
+		"@mariozechner/pi-coding-agent": "*",
+		"@mariozechner/pi-tui": "*",
+		"@sinclair/typebox": "*"
+	},
+	"packageManager": "pnpm@12.31.0",
+	"pi": {
+		"extensions": [
+			"./pi-extension/subagents/index.ts"
+		],
+		"prompts": [
+			"./prompts/*.md"
+		]
+	}
 }
