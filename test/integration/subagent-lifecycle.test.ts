@@ -9,7 +9,7 @@
  * Duration: ~30-90s per test.
  *
  * Run inside tmux:
- *   tmux new 'npm run test:integration'
+ *   tmux new 'pnpm test:integration'
  *
  * Configuration:
  *   PI_TEST_TIMEOUT   — per-test timeout in ms (default: 120000)
